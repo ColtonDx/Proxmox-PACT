@@ -93,9 +93,23 @@ wait_for 300 "SSH on the guest" guest true
 echo "SSH is up"
 endstep
 
+# cloud-init exits 2 for "done, with recoverable errors" (e.g. it could not set the
+# hostname under QEMU user networking); only a hard error or a timeout is a failure.
+cloud_init_wait() {
+    local rc=0
+    timeout "$1" ssh "${SSH_OPTS[@]}" ci@127.0.0.1 'sudo cloud-init status --wait --long' || rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]
+}
+
 step "Wait for cloud-init"
-timeout 600 ssh "${SSH_OPTS[@]}" ci@127.0.0.1 'sudo cloud-init status --wait --long' \
-    || fail "cloud-init did not finish successfully"
+cloud_init_wait 600 || fail "cloud-init did not finish successfully"
+endstep
+
+# Scripts/proxmox.sh installs qemu-guest-agent into each image with virt-customize before
+# Packer runs, so the base cloud images do not necessarily carry it. Do the same here.
+step "Install qemu-guest-agent (as proxmox.sh does)"
+guest 'if command -v apt-get >/dev/null; then sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-guest-agent; else sudo dnf install -y -q qemu-guest-agent; fi' \
+    || fail "could not install qemu-guest-agent"
 endstep
 
 step "Run Ansible/Playbooks/image_customizations.yml"
@@ -112,8 +126,8 @@ INV
 ) || fail "the customisation playbook failed"
 endstep
 
-# The playbook installs these; Packer builds on the Proxmox side rely on the guest agent
-# being present in the base image (qemu_agent = true in the template).
+# unzip/zip/curl/nano come from the playbook; qemu-guest-agent is what Packer's
+# qemu_agent = true needs (installed above).
 check_guest() {
     # shellcheck disable=SC2016
     guest 'export PATH=$PATH:/usr/sbin:/sbin; for c in unzip zip curl nano qemu-ga; do command -v "$c" >/dev/null || { echo "missing: $c"; exit 1; }; done'
@@ -130,8 +144,7 @@ sleep 20
 # boot_id changes on a real reboot; SSH may briefly still answer from the old boot.
 rebooted() { [ "$(guest cat /proc/sys/kernel/random/boot_id)" != "$boot_before" ]; }
 wait_for 300 "the guest to come back after reboot" rebooted
-timeout 300 ssh "${SSH_OPTS[@]}" ci@127.0.0.1 'sudo cloud-init status --wait' \
-    || fail "cloud-init unhealthy after reboot"
+cloud_init_wait 300 || fail "cloud-init unhealthy after reboot"
 check_guest || fail "expected packages are missing after reboot"
 guest 'systemctl is-system-running || true; systemctl --failed --no-legend || true'
 endstep
