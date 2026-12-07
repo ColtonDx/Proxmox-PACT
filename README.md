@@ -193,6 +193,18 @@ boots each one to prove it works, then deletes everything — the pre-release ga
 Static checks (ShellCheck, Packer validate, yamllint, Ansible syntax) run in CI
 on every push. See **[Testing and CI](../../wiki/Testing-and-CI)**.
 
+Two more automated layers run without a Proxmox host:
+
+- **Image check** (`image-check.yml`, weekly and on changes to `Scripts/proxmox.sh`):
+  confirms every distro's image URL responds and its checksum file lists the image.
+  Scheduled runs open an issue when an upstream file has moved or disappeared.
+- **Boot test** (`boot-test.yml`, on pull requests that touch the build files): boots the
+  cloud image under QEMU/KVM, runs `Ansible/Playbooks/image_customizations.yml` the way
+  Packer does, and checks the VM reboots cleanly. It covers the distros whose metadata
+  changed plus a smoke set, or every released distro when shared files change.
+
+Neither replaces `Scripts/test.sh`, the only test that builds real templates on Proxmox.
+
 ## Documentation
 
 - **[`examples/`](examples/)** — copy-paste configurations and commands

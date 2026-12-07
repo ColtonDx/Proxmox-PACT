@@ -1,0 +1,88 @@
+name: Boot test
+
+# Boots each selected cloud image under QEMU/KVM, applies the same Ansible playbook Packer
+# runs, and checks the guest survives a reboot. No Proxmox host is needed. By default a PR
+# gets the distros whose metadata row changed plus a smoke set (Debian, Ubuntu, Fedora);
+# changes to the shared build files test every released distro. The full build-on-Proxmox
+# test remains Scripts/test.sh.
+on:
+  pull_request:
+    paths:
+      - 'Ansible/**'
+      - 'Packer/**'
+      - 'Scripts/proxmox.sh'
+      - '.github/scripts/**'
+      - '.github/workflows/boot-test.yml'
+  workflow_dispatch:
+    inputs:
+      distro:
+        description: "Distro id, 'smoke' (default) or 'all'"
+        default: smoke
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: boot-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  select:
+    name: Select distros
+    runs-on: ubuntu-latest
+    outputs:
+      distros: ${{ steps.pick.outputs.distros }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Pick distros
+        id: pick
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          INPUT_DISTRO: ${{ inputs.distro }}
+        run: |
+          set -euo pipefail
+          arg="${INPUT_DISTRO:-$BASE_SHA}"
+          distros="$(.github/scripts/select-distros.sh "${arg:-smoke}")"
+          echo "distros=$distros" >> "$GITHUB_OUTPUT"
+          echo "Selected: $distros" >> "$GITHUB_STEP_SUMMARY"
+
+  boot:
+    name: Boot ${{ matrix.distro }}
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: ${{ fromJSON(needs.select.outputs.distros) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install QEMU and cloud-init tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+      - name: Install Ansible
+        run: pip install --quiet ansible-core==2.22.0
+      - name: Boot, customise, reboot
+        env:
+          WORK_DIR: ${{ runner.temp }}/boot-${{ matrix.distro }}
+        run: .github/scripts/boot-test.sh "${{ matrix.distro }}"
+      - name: Upload serial console log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: serial-${{ matrix.distro }}
+          path: ${{ runner.temp }}/boot-${{ matrix.distro }}/serial.log
+          if-no-files-found: ignore
