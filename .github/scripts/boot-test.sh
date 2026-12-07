@@ -116,7 +116,7 @@ endstep
 # being present in the base image (qemu_agent = true in the template).
 check_guest() {
     # shellcheck disable=SC2016
-    guest 'for c in unzip zip curl nano qemu-ga; do command -v "$c" >/dev/null || { echo "missing: $c"; exit 1; }; done'
+    guest 'export PATH=$PATH:/usr/sbin:/sbin; for c in unzip zip curl nano qemu-ga; do command -v "$c" >/dev/null || { echo "missing: $c"; exit 1; }; done'
 }
 
 step "Assert customisations"
