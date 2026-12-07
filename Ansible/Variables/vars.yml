@@ -3,3 +3,6 @@
 # Add custom variables here as needed for playbook customization
 # Example:
 # custom_key: custom_value
+
+# Keep this a mapping: ansible-core rejects an empty vars file passed with -e @file.
+{}

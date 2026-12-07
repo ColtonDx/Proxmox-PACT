@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Boots one distro's cloud image under QEMU/KVM, runs the Packer Ansible playbook against
+# it the way Packer does, and checks the result survives a reboot. No Proxmox involved.
+#
+# Usage: boot-test.sh <distro-id>
+# Env:   WORK_DIR   scratch directory (default: a new temp dir); serial.log lands here
+#        SSH_PORT   host port forwarded to the guest's SSH (default 2222)
+set -euo pipefail
+
+# shellcheck source=/dev/null
+. "$(dirname "${BASH_SOURCE[0]}")/distro-lib.sh"
+
+distro="${1:?usage: boot-test.sh <distro-id>}"
+load_distro_metadata
+entry="$(metadata_for "$distro")" || { echo "Unknown distro: $distro" >&2; exit 2; }
+IFS='|' read -r _id _name _offset _filename url sum_url algo <<<"$entry"
+remote_name="${url##*/}"
+
+WORK_DIR="${WORK_DIR:-$(mktemp -d)}"
+SSH_PORT="${SSH_PORT:-2222}"
+mkdir -p "$WORK_DIR"
+SERIAL_LOG="$WORK_DIR/serial.log"
+PIDFILE="$WORK_DIR/qemu.pid"
+KEY="$WORK_DIR/id_ed25519"
+SSH_OPTS=(-i "$KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+          -o LogLevel=ERROR -o ConnectTimeout=5 -o BatchMode=yes -o IdentitiesOnly=yes)
+
+step() { echo "::group::$*"; }
+endstep() { echo "::endgroup::"; }
+fail() { echo "::error title=Boot test ($distro)::$*"; exit 1; }
+
+cleanup() {
+    if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+
+# shellcheck disable=SC2029
+guest() { ssh "${SSH_OPTS[@]}" ci@127.0.0.1 "$@"; }
+
+# wait_for <seconds> <description> <command...>: retry until the command succeeds.
+wait_for() {
+    local timeout="$1" what="$2" end
+    shift 2
+    end=$((SECONDS + timeout))
+    until "$@" >/dev/null 2>&1; do
+        [ "$SECONDS" -lt "$end" ] || fail "timed out after ${timeout}s waiting for $what"
+        sleep 5
+    done
+}
+
+boot_vm() {
+    qemu-system-x86_64 -enable-kvm -cpu host -machine q35 -m 3072 -smp 2 \
+        -display none -serial "file:$SERIAL_LOG" \
+        -drive "file=$WORK_DIR/overlay.qcow2,if=virtio,format=qcow2" \
+        -drive "file=$WORK_DIR/seed.iso,if=virtio,format=raw,media=cdrom,readonly=on" \
+        -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" -device virtio-net-pci,netdev=n0 \
+        -daemonize -pidfile "$PIDFILE"
+}
+
+step "Download and verify $remote_name"
+image="$WORK_DIR/$remote_name"
+curl -fsSL --retry 3 --retry-delay 2 -o "$image" "$url" || fail "could not download $url"
+curl -fsSL --retry 3 --retry-delay 2 -o "$WORK_DIR/checksums" "$sum_url" || fail "could not download $sum_url"
+expected="$(lookup_checksum "$WORK_DIR/checksums" "$remote_name")"
+[ -n "$expected" ] || fail "$sum_url lists no checksum for $remote_name"
+actual="$("${algo}sum" "$image" | awk '{print $1}')"
+[ "$expected" = "$actual" ] || fail "$algo mismatch (expected $expected, got $actual)"
+echo "Checksum OK ($algo)"
+endstep
+
+step "Prepare overlay and cloud-init seed"
+qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$WORK_DIR/overlay.qcow2" 12G
+ssh-keygen -q -t ed25519 -N '' -f "$KEY"
+cat >"$WORK_DIR/user-data" <<UD
+#cloud-config
+users:
+  - name: ci
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - $(cat "$KEY.pub")
+ssh_pwauth: false
+UD
+printf 'instance-id: pact-ci-%s\nlocal-hostname: pact-ci\n' "$distro" >"$WORK_DIR/meta-data"
+cloud-localds "$WORK_DIR/seed.iso" "$WORK_DIR/user-data" "$WORK_DIR/meta-data"
+endstep
+
+step "Boot VM"
+[ -w /dev/kvm ] || fail "/dev/kvm is not available to this runner"
+boot_vm
+wait_for 300 "SSH on the guest" guest true
+echo "SSH is up"
+endstep
+
+# cloud-init exits 2 for "done, with recoverable errors" (e.g. it could not set the
+# hostname under QEMU user networking); only a hard error or a timeout is a failure.
+cloud_init_wait() {
+    local rc=0
+    timeout "$1" ssh "${SSH_OPTS[@]}" ci@127.0.0.1 'sudo cloud-init status --wait --long' || rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]
+}
+
+step "Wait for cloud-init"
+cloud_init_wait 600 || fail "cloud-init did not finish successfully"
+endstep
+
+# Scripts/proxmox.sh installs qemu-guest-agent into each image with virt-customize before
+# Packer runs, so the base cloud images do not necessarily carry it. Do the same here.
+step "Install qemu-guest-agent (as proxmox.sh does)"
+guest 'if command -v apt-get >/dev/null; then sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-guest-agent; else sudo dnf install -y -q qemu-guest-agent; fi' \
+    || fail "could not install qemu-guest-agent"
+endstep
+
+step "Run Ansible/Playbooks/image_customizations.yml"
+cat >"$WORK_DIR/inventory.ini" <<INV
+[all]
+guest ansible_host=127.0.0.1 ansible_port=$SSH_PORT ansible_user=ci ansible_ssh_private_key_file=$KEY ansible_ssh_common_args='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes'
+INV
+(
+    cd "$PACT_ROOT"
+    # Same extra vars the Packer ansible provisioner passes.
+    timeout 1500 ansible-playbook -i "$WORK_DIR/inventory.ini" \
+        -e @Ansible/Variables/vars.yml -e "distro=$distro" \
+        Ansible/Playbooks/image_customizations.yml
+) || fail "the customisation playbook failed"
+endstep
+
+# unzip/zip/curl/nano come from the playbook; qemu-guest-agent is what Packer's
+# qemu_agent = true needs (installed above).
+check_guest() {
+    # shellcheck disable=SC2016
+    guest 'export PATH=$PATH:/usr/sbin:/sbin; for c in unzip zip curl nano qemu-ga; do command -v "$c" >/dev/null || { echo "missing: $c"; exit 1; }; done'
+}
+
+step "Assert customisations"
+check_guest || fail "expected packages are missing after the playbook"
+endstep
+
+step "Reboot"
+boot_before="$(guest cat /proc/sys/kernel/random/boot_id)"
+guest 'sudo systemctl reboot' || true
+sleep 20
+# boot_id changes on a real reboot; SSH may briefly still answer from the old boot.
+rebooted() { [ "$(guest cat /proc/sys/kernel/random/boot_id)" != "$boot_before" ]; }
+wait_for 300 "the guest to come back after reboot" rebooted
+cloud_init_wait 300 || fail "cloud-init unhealthy after reboot"
+check_guest || fail "expected packages are missing after reboot"
+guest 'systemctl is-system-running || true; systemctl --failed --no-legend || true'
+endstep
+
+echo "Boot test passed for $distro"

@@ -1,0 +1,75 @@
+name: Image check
+
+# Verifies that every distro in Scripts/proxmox.sh still has a reachable image URL and a
+# checksum file listing that image, so a moved or retired upstream file is noticed within
+# a week rather than at the next template build. Only the checksum files are downloaded.
+# Scheduled/manual runs file (or update) a GitHub issue on failure; pull requests only fail.
+on:
+  schedule:
+    - cron: '0 6 * * 1'   # Mondays 06:00 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'Scripts/proxmox.sh'
+      - '.github/scripts/**'
+      - '.github/workflows/image-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  links:
+    name: Image and checksum links
+    runs-on: ubuntu-latest
+    outputs:
+      failures: ${{ steps.collect.outputs.failures }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check every distro
+        id: check
+        continue-on-error: true
+        env:
+          FAILURES_FILE: ${{ runner.temp }}/failures.md
+        run: .github/scripts/image-check.sh
+      - name: Collect failures
+        id: collect
+        run: |
+          {
+            echo 'failures<<FAILURES_EOF'
+            cat "$RUNNER_TEMP/failures.md" 2>/dev/null || true
+            echo 'FAILURES_EOF'
+          } >> "$GITHUB_OUTPUT"
+      - name: Fail if any distro failed
+        if: steps.check.outcome == 'failure'
+        run: exit 1
+
+  report:
+    name: Open or update issue
+    needs: links
+    if: failure() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: File the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FAILURES: ${{ needs.links.outputs.failures }}
+        run: |
+          set -euo pipefail
+          title="Image check: broken distro downloads"
+          {
+            echo "The image check found problems (run: $RUN_URL)."
+            echo
+            echo "$FAILURES"
+          } > body.md
+          number="$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")"
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file body.md
+          else
+            gh issue create --title "$title" --body-file body.md
+          fi

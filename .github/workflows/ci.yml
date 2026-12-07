@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Run ShellCheck
         # shellcheck is preinstalled on GitHub-hosted runners and reads .shellcheckrc
-        run: shellcheck Scripts/*.sh
+        run: shellcheck Scripts/*.sh .github/scripts/*.sh
 
   packer:
     name: Packer (fmt + validate)
