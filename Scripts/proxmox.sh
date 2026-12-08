@@ -16,7 +16,7 @@
 #                               Also accepts: --storage=NAME (for backward compatibility)
 #   --build=LIST                Comma-separated list of distros to create
 #                               Options: all, debian, ubuntu, or individual names
-#                               Example: debian12,ubuntu2404,fedora43
+#                               Example: debian12,ubuntu2404,fedora44
 #   --rebuild-templates            Delete existing VMs before building (destructive)
 #   --run-packer                Packer will customize templates after creation
 #                               Also accepts: --packer-enabled (for backward compatibility)
@@ -31,7 +31,7 @@
 # (base64-encoded so arbitrary content survives the SSH command line intact).
 #
 # Distro Options:
-#   Individual: debian12, debian13, ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610, fedora43, fedora44
+#   Individual: debian12, debian13, ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610, fedora44, fedora45
 #   Groups:     debian (all Debian versions), ubuntu (all Ubuntu versions), fedora (all Fedora versions)
 #   Special:    all (create every released distro)
 #
@@ -43,7 +43,7 @@
 # VMIDs Assignment (with default VMID_BASE=800):
 #   debian12: 802,   debian13: 803
 #   ubuntu2204: 811, ubuntu2404: 812, ubuntu2604: 814, ubuntu2610: 815
-#   fedora43: 823,   fedora44: 824
+#   fedora44: 824,   fedora45: 825
 #
 # If Packer is enabled (--run-packer), customized VMs get base+100 offset
 # Example: debian12 base template = 802, Packer customized = 902
@@ -81,8 +81,8 @@ declare -a DISTRO_METADATA=(
     "ubuntu2404|Ubuntu-2404|12|ubuntu-2404-template.img|https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img|https://cloud-images.ubuntu.com/releases/24.04/release/SHA256SUMS|sha256"
     "ubuntu2604|Ubuntu-2604|14|ubuntu-2604-template.img|https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-amd64.img|https://cloud-images.ubuntu.com/releases/26.04/release/SHA256SUMS|sha256"
     "ubuntu2610|Ubuntu-2610|15|ubuntu-2610-template.img|https://cloud-images.ubuntu.com/releases/stonking/release/ubuntu-26.10-server-cloudimg-amd64.img|https://cloud-images.ubuntu.com/releases/stonking/release/SHA256SUMS|sha256"
-    "fedora43|Fedora-43|23|fedora-43-template.qcow2|https://fedora.mirror.constant.com/fedora/linux/releases/43/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2|https://fedora.mirror.constant.com/fedora/linux/releases/43/Cloud/x86_64/images/Fedora-Cloud-43-1.6-x86_64-CHECKSUM|sha256"
     "fedora44|Fedora-44|24|fedora-44-template.qcow2|https://fedora.mirror.constant.com/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2|https://fedora.mirror.constant.com/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-44-1.7-x86_64-CHECKSUM|sha256"
+    "fedora45|Fedora-45|25|fedora-45-template.qcow2|https://fedora.mirror.constant.com/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2|https://fedora.mirror.constant.com/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-45-1.4-x86_64-CHECKSUM|sha256"
 )
 
 # List of known distro ids, derived from DISTRO_METADATA above (single source of truth).
@@ -129,7 +129,7 @@ Options:
                         all      - build every released distro (default)
                         debian   - debian12, debian13
                         ubuntu   - ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610
-                        fedora   - fedora43, fedora44
+                        fedora   - fedora44, fedora45
                       Individual names: ${DISTRO_IDS[*]}${_staged_usage}
     --rebuild-templates     Delete existing VMs at target VMIDs before building (destructive).
                       Without this flag, existing VMs are preserved.

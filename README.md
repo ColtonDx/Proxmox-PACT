@@ -170,8 +170,8 @@ Copy-paste configs, one-liners, answerfiles, and a sample playbook live in
 |--------|----------:|--------|----------:|
 | Debian 12 | 802 | Ubuntu 26.04 | 814 |
 | Debian 13 | 803 | Ubuntu 26.10 | 815 |
-| Ubuntu 22.04 | 811 | Fedora 43 | 823 |
-| Ubuntu 24.04 | 812 | Fedora 44 | 824 |
+| Ubuntu 22.04 | 811 | Fedora 44 | 824 |
+| Ubuntu 24.04 | 812 | Fedora 45 | 825 |
 
 VMIDs are `base + offset` (default base `800`). With Packer, customized
 templates get `base + 100 + offset` (e.g. Debian 12 → 902).
@@ -180,6 +180,10 @@ templates get `base + 100 + offset` (e.g. Debian 12 → 902).
 > now unused; every other VMID is unchanged, so existing templates keep their IDs.
 > If you have `debian11` in an answerfile or `--build-distros`, drop it — the
 > build will otherwise stop with an unknown-distro error.
+>
+> Fedora 43 was removed after its end of life on 1 December 2026 and replaced by
+> Fedora 45 (VMID 825). VMID 823 is now unused; drop `fedora43` from answerfiles
+> and `--build-distros`.
 
 Ubuntu 26.10 is an interim release, supported until July 2027 — pick 26.04 LTS
 for anything long-lived. New releases can be pre-staged ahead of their upstream

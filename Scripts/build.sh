@@ -466,7 +466,7 @@ Notes:
   - If --interactive is set, no other arguments are allowed (it overrides everything).
   - Without --local, defaults to SSH mode (remote Proxmox).
   - Without --rebuild-templates, existing VMs at target VMIDs are preserved (safer).
-  - --build-distros accepts: all, debian, ubuntu, fedora, individual names (debian12, debian13, ubuntu2204, fedora43, etc.)
+  - --build-distros accepts: all, debian, ubuntu, fedora, individual names (debian12, debian13, ubuntu2204, fedora44, etc.)
   - Pre-staged distros are wired up ahead of their upstream release and are left out of
     'all' and of the family groups; name one explicitly to build it.
   - --custom-packerfile allows using a custom Packer template with --run-packer.
