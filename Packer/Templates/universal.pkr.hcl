@@ -5,7 +5,7 @@
 # the 'distro' variable. Supported distros:
 #   - debian12, debian13
 #   - ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610
-#   - fedora43, fedora44
+#   - fedora44, fedora45
 #
 # Usage:
 #   packer build -var "distro=debian12" -var-file=vars.json universal.pkr.hcl
@@ -64,7 +64,7 @@ variable "vmid" {
 
 variable "distro" {
   type        = string
-  description = "Distribution to build (debian12, debian13, ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610, fedora43, fedora44)"
+  description = "Distribution to build (debian12, debian13, ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610, fedora44, fedora45)"
 }
 
 variable "ansible_playbook" {
@@ -106,13 +106,13 @@ locals {
       template_name = "Template-Ubuntu-2610"
       vm_name       = "PACT-Ubuntu-2610"
     }
-    fedora43 = {
-      template_name = "Template-Fedora-43"
-      vm_name       = "PACT-Fedora-43"
-    }
     fedora44 = {
       template_name = "Template-Fedora-44"
       vm_name       = "PACT-Fedora-44"
+    }
+    fedora45 = {
+      template_name = "Template-Fedora-45"
+      vm_name       = "PACT-Fedora-45"
     }
   }
 
