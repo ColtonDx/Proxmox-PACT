@@ -21,6 +21,8 @@ jobs:
       - name: Run ShellCheck
         # shellcheck is preinstalled on GitHub-hosted runners and reads .shellcheckrc
         run: shellcheck Scripts/*.sh .github/scripts/*.sh
+      - name: Answerfile loader tests
+        run: .github/scripts/answerfile-test.sh
 
   packer:
     name: Packer (fmt + validate)
@@ -52,6 +54,7 @@ jobs:
               -var "proxmox_target_node=pve" \
               -var "proxmox_storage=local-lvm" \
               -var "vmid=999" \
+              -var "clone_vm_id=998" \
               Packer/Templates/universal.pkr.hcl
             echo "::endgroup::"
           done

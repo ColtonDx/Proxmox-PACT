@@ -133,6 +133,7 @@ else
              "$PACT_BOOTSTRAP_DIR/Ansible/Variables"
     for _f in Scripts/proxmox.sh \
               Scripts/tui.sh \
+              Scripts/answerfile.sh \
               Packer/Templates/universal.pkr.hcl \
               Ansible/Playbooks/image_customizations.yml \
               Ansible/Variables/vars.yml; do
@@ -157,6 +158,16 @@ if [ -f "$SCRIPT_DIR/tui.sh" ]; then
     source "$SCRIPT_DIR/tui.sh"
 else
     echo "Error: could not find $SCRIPT_DIR/tui.sh" >&2
+    exit 1
+fi
+
+# Answerfile loader: answerfiles are parsed as data (allowlisted KEY=value lines), never
+# sourced, so an answerfile or a downloaded URL can't run code.
+# shellcheck source=Scripts/answerfile.sh
+if [ -f "$SCRIPT_DIR/answerfile.sh" ]; then
+    source "$SCRIPT_DIR/answerfile.sh"
+else
+    echo "Error: could not find $SCRIPT_DIR/answerfile.sh" >&2
     exit 1
 fi
 
@@ -204,7 +215,7 @@ PRINT_PRIVATE_KEY=false
 # LOAD ANSWERFILE (.env.local by default, or --answerfile-path / PACT_ANSWERFILE_PATH)
 #####################################################################################
 # Resolve the answerfile path first (a CLI --answerfile-path beats PACT_ANSWERFILE_PATH),
-# then source it HERE, before the PACT_* env block and the CLI parse loop further down.
+# then load it HERE, before the PACT_* env block and the CLI parse loop further down.
 # That ordering is what enforces the documented precedence:
 #     CLI args  >  PACT_* env vars  >  answerfile  >  built-in defaults
 # i.e. the answerfile can only override the defaults, never a value the user passed
@@ -222,8 +233,7 @@ CONFIG_FILE_EXPANDED="${CONFIG_FILE_EXPANDED/#\~/$HOME}"
 CONFIG_LOADED=false
 if [ -f "$CONFIG_FILE_EXPANDED" ]; then
     echo "Loading configuration from $CONFIG_FILE_EXPANDED..."
-    # shellcheck source=/dev/null
-    source "$CONFIG_FILE_EXPANDED"
+    load_answerfile "$CONFIG_FILE_EXPANDED" || exit 1
     CONFIG_LOADED=true
 fi
 
@@ -647,16 +657,14 @@ if [ "$PACT_ARGC" -eq 0 ] && [ "$INTERACTIVE_MODE" = false ] && [ "$CONFIG_LOADE
                     echo "Error: failed to download answerfile from $_af" >&2
                     exit 1
                 fi
-                # shellcheck source=/dev/null
-                source "$_aftmp"
+                load_answerfile "$_aftmp" || exit 1
             else
                 _af="${_af/#\~/$HOME}"
                 if [ ! -f "$_af" ]; then
                     echo "Error: answerfile not found: $_af" >&2
                     exit 1
                 fi
-                # shellcheck source=/dev/null
-                source "$_af"
+                load_answerfile "$_af" || exit 1
             fi
         fi
         ask _cap "Custom Ansible playbook URL/path (blank to skip)" "" custom_playbook
@@ -1060,8 +1068,9 @@ start_packer() {
         fi
 
         local offset="${DISTRO_OFFSET[$distro_id]}"
-        local vmid=$((VMID_BASE + 100 + offset))
-        packer_build "$distro_id" "$vmid" "${DISTRO_NAME[$distro_id]}" \
+        local base_vmid=$((VMID_BASE + offset))
+        local vmid=$((base_vmid + 100))
+        packer_build "$distro_id" "$vmid" "$base_vmid" "${DISTRO_NAME[$distro_id]}" \
             "$packerfile" "$ansiblefile" "$ansiblevarfile" || return 1
     done
 }
@@ -1070,10 +1079,19 @@ start_packer() {
 packer_build() {
     local distro_id="$1"
     local vmid="$2"
-    local distro_name="$3"
-    local packerfile="$4"
-    local ansiblefile="$5"
-    local ansiblevarfile="$6"
+    local base_vmid="$3"
+    local distro_name="$4"
+    local packerfile="$5"
+    local ansiblefile="$6"
+    local ansiblevarfile="$7"
+
+    # The default template clones the base template by VMID (names aren't unique in
+    # Proxmox). Packer rejects -var for an undeclared variable, so only pass it to
+    # templates that declare it (custom Packer files may still clone by name).
+    local -a extra_vars=()
+    if grep -Eq '^[[:space:]]*variable[[:space:]]+"clone_vm_id"' "$packerfile"; then
+        extra_vars+=(-var "clone_vm_id=$base_vmid")
+    fi
 
     if ! packer build \
         -var "proxmox_target_node=$PROXMOX_TARGET_NODE" \
@@ -1085,6 +1103,7 @@ packer_build() {
         -var "distro=$distro_id" \
         -var "ansible_playbook=$ansiblefile" \
         -var "ansible_varfile=$ansiblevarfile" \
+        ${extra_vars[@]+"${extra_vars[@]}"} \
         "$packerfile"; then
         echo "Error: Packer build failed for $distro_name" >&2
         return 1

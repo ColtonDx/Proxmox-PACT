@@ -338,7 +338,7 @@ penguin_help_text() {
             echo "Your own Packer template, replacing the universal one PACT ships. This is the advanced escape hatch - change it when you need different VM hardware, a different provisioner, or extra build steps. Give a local path or a URL. Leave it blank unless you have a specific reason, because your template has to accept the same variables PACT passes in."
             ;;
         answerfile)
-            echo "An answerfile is a plain file of KEY=value settings that replaces this whole interview - handy once you have a configuration you want to repeat or share. Give a local path or a URL to one. PACT already reads .env.local from the repo automatically, so you only need this to point somewhere else. There are ready-made examples in the repo's examples/answerfiles directory."
+            echo "An answerfile is a plain file of KEY=value settings that replaces this whole interview - handy once you have a configuration you want to repeat or share. It is only read as settings and never run as a script, and unknown names are ignored with a warning. Give a local path or a URL to one. PACT already reads .env.local from the repo automatically, so you only need this to point somewhere else. There are ready-made examples in the repo's examples/answerfiles directory."
             ;;
         interactive_gate)
             echo "No configuration was found, so PACT is offering to walk you through the settings one question at a time - that is interactive mode, and it is the easiest way to start. Answer No if you would rather point at an answerfile you already have. You can get this guided interview at any time by running the script with --interactive."

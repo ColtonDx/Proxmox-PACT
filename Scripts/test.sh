@@ -432,7 +432,7 @@ build_variable_mode() {
     ( cd "$REPO_ROOT" && PACT_VMID_BASE="$TEST_VMID_BASE" ./Scripts/build.sh "${build_args[@]}" )
 }
 
-# Build in ANSWERFILE mode: write a temp answerfile and let build.sh source it.
+# Build in ANSWERFILE mode: write a temp answerfile and let build.sh load it.
 build_answerfile_mode() {
     local answerfile
     answerfile="$(mktemp "${TMPDIR:-/tmp}/pact_test_answerfile.XXXXXX")"
