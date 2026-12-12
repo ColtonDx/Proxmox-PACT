@@ -24,7 +24,7 @@
 #                               Also accepts: --packer-enabled (for backward compatibility)
 #   --customize-cloudinit       Apply Cloud-Init defaults (username/password/SSH key) to templates
 #   --cloudinit-user=USER       Cloud-Init default username (requires --customize-cloudinit)
-#   --cloudinit-password=PASS  Cloud-Init default password (stored in plaintext by Proxmox; SSH keys are safer)
+#   --cloudinit-password=PASS  Cloud-Init default password (stored by Proxmox as a hash; SSH keys are safer)
 #   --cloudinit-ssh-key-file=PATH  Local path (on this host) to a file of SSH public keys, one per line
 #   --help                      Display help message
 #
@@ -53,18 +53,24 @@
 # Transactional replace (--rebuild-templates):
 #   A VMID that already exists is never destroyed before its replacement is complete.
 #   The replacement is built at a temporary VMID (900000000 + final VMID, e.g. 900000802
-#   for 802; final VMIDs must stay below 100000000, which VMID_BASE <= 99999000 ensures),
-#   checking the exit code of every qm step. If any step fails, only the temporary VM is
-#   destroyed and the existing template is left untouched. On success the old template is
-#   destroyed and the temporary one is full-cloned to the final VMID (Proxmox cannot
-#   renumber a VM in place), marked as a template, and the temporary VM is removed.
-#   The one remaining failure window is that last swap: if the clone fails after the old
-#   template was removed, the finished replacement is kept at the temporary VMID and the
-#   error message says how to finish by hand. A VMID with no existing VM is built in place
-#   and removed again if any step fails, so a failed build never leaves an orphan VM.
-#   With --run-packer the base template is an intermediate (its description contains
-#   "pact-intermediate"); one left behind by an interrupted run is replaced automatically
-#   on the next run instead of blocking it.
+#   for 802; see pact-common.sh), checking the exit code of every qm step. If any step
+#   fails, only the temporary VM is destroyed and the existing template is left untouched.
+#   On success the old template is destroyed and the temporary one is full-cloned to the
+#   final VMID (Proxmox cannot renumber a VM in place), marked as a template, and the
+#   temporary VM is removed. The one remaining failure window is that last swap: if it is
+#   interrupted after the old template was removed, the finished replacement stays at the
+#   temporary VMID and the next run completes the promotion instead of deleting it.
+#   A VMID with no existing VM is built in place and removed again if any step fails.
+#   Everything is checked up front, before any download: temporary VMIDs must be free or
+#   reclaimable, and a template that is about to be replaced must have no linked clones.
+#
+# Ownership and locking:
+#   Every VM this script creates is tagged "pact" and "pact-run-<run id>"; base templates
+#   built for Packer also get "pact-intermediate". Only VMs carrying the "pact" tag are
+#   ever cleaned up automatically (names are not used), and never one of the running run.
+#   One host-wide lock (flock) is held for the whole run; build.sh holds it for the full
+#   run including the Packer phase and tells this script so with PACT_LOCK_HELD=1.
+#   A leftover intermediate base from an interrupted run is replaced on the next run.
 #
 # Usage Examples:
 #   # Create Debian 12 and Ubuntu 24.04 templates
@@ -77,6 +83,23 @@
 #   ./proxmox.sh --vmid-base=800 --proxmox-storage=local-lvm --build=debian --rebuild-templates
 #
 ################################################################################
+
+# Shared constants (temporary VMID range, VMID cap, ownership tags, input patterns). It must
+# sit next to this script; build.sh ships both files together.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$SCRIPT_DIR/pact-common.sh" ]; then
+    echo "Error: $SCRIPT_DIR/pact-common.sh not found (it must be next to proxmox.sh)." >&2
+    exit 1
+fi
+# shellcheck source=Scripts/pact-common.sh
+. "$SCRIPT_DIR/pact-common.sh"
+
+# Identifies this run in the tags of the VMs it creates. build.sh passes one id for the whole
+# run (build and Packer phases); a direct run makes its own.
+PACT_RUN_ID="${PACT_RUN_ID:-$(date +%s)$RANDOM}"
+
+# Where Proxmox keeps cluster-wide VM/CT configs (overridable for tests).
+PACT_PVE_DIR="${PACT_PVE_DIR:-/etc/pve}"
 
 # --- CLI parameter handling ---
 # Defaults if not provided on the command line
@@ -158,7 +181,7 @@ Options:
                       checksum file is unavailable.
     --customize-cloudinit    Apply Cloud-Init defaults (username/password/SSH key) to created templates.
     --cloudinit-user=USER    Cloud-Init default username (requires --customize-cloudinit).
-    --cloudinit-password=PASS  Cloud-Init default password (plaintext in the VM config; SSH keys are safer).
+    --cloudinit-password=PASS  Cloud-Init default password (stored as a hash in the VM config; SSH keys are safer).
     --cloudinit-ssh-key-file=PATH  Local path to a file of SSH public keys, one per line.
     --help            Show this help and exit
 EOF
@@ -173,7 +196,6 @@ RUN_PACKER=false
 PROMOTE_FROM=""
 PROMOTE_TO=""
 PROMOTE_NAME=""
-PROMOTE_DESCRIPTION=""
 DISCARD_TEMP=""
 VERIFY_CHECKSUMS=true
 CUSTOMIZE_CLOUDINIT=false
@@ -210,7 +232,6 @@ for arg in "$@"; do
         --promote-from=*) PROMOTE_FROM="${arg#*=}" ;;
         --promote-to=*) PROMOTE_TO="${arg#*=}" ;;
         --promote-name=*) PROMOTE_NAME="${arg#*=}" ;;
-        --promote-description=*) PROMOTE_DESCRIPTION="${arg#*=}" ;;
         --discard-temp=*) DISCARD_TEMP="${arg#*=}" ;;
         --help) print_usage; exit 0 ;;
         *) echo "Unknown option: $arg"; print_usage; exit 1 ;;
@@ -219,21 +240,15 @@ done
 
 # Strict input checks: these values end up in qm commands, so reject anything unexpected
 # up front. (build.sh validates the same patterns before it ever reaches this script.)
-PACT_TEMP_VMID_OFFSET=900000000   # temporary VMID = this + the final VMID
-PACT_VMID_MIN=100
-PACT_VMID_BASE_MAX=99999000       # keeps every final VMID (base + 100 + offset) below 100000000
-PACT_INTERMEDIATE_MARK="pact-intermediate"
-
-if ! [[ "$VMID_BASE" =~ ^[1-9][0-9]*$ ]] || [ "${#VMID_BASE}" -gt 8 ] \
-        || [ "$VMID_BASE" -lt "$PACT_VMID_MIN" ] || [ "$VMID_BASE" -gt "$PACT_VMID_BASE_MAX" ]; then
+if ! pact_valid_vmid_base "$VMID_BASE"; then
     echo "Error: VMID base must be an integer between $PACT_VMID_MIN and $PACT_VMID_BASE_MAX (got '$VMID_BASE')." >&2
     exit 1
 fi
-if ! [[ "$PROXMOX_STORAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+if ! [[ "$PROXMOX_STORAGE" =~ $PACT_RE_STORAGE ]]; then
     echo "Error: invalid storage name '$PROXMOX_STORAGE' (letters, digits, '.', '_' and '-' only)." >&2
     exit 1
 fi
-if [ -n "$CLOUDINIT_USER" ] && ! [[ "$CLOUDINIT_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]]; then
+if [ -n "$CLOUDINIT_USER" ] && ! [[ "$CLOUDINIT_USER" =~ $PACT_RE_USER ]]; then
     echo "Error: invalid Cloud-Init user name '$CLOUDINIT_USER'." >&2
     exit 1
 fi
@@ -243,8 +258,12 @@ for _v in "$PROMOTE_FROM" "$PROMOTE_TO" "$DISCARD_TEMP"; do
         exit 1
     fi
 done
-if ! [[ "$PROMOTE_NAME" =~ ^[A-Za-z0-9._-]*$ ]] || ! [[ "$PROMOTE_DESCRIPTION" =~ ^[A-Za-z0-9\ ._:,\(\)-]*$ ]]; then
-    echo "Error: invalid template name or description." >&2
+if ! [[ "$PROMOTE_NAME" =~ ^[A-Za-z0-9._-]*$ ]]; then
+    echo "Error: invalid template name." >&2
+    exit 1
+fi
+if ! [[ "$PACT_RUN_ID" =~ $PACT_RE_RUN_ID ]]; then
+    echo "Error: invalid PACT_RUN_ID '$PACT_RUN_ID'." >&2
     exit 1
 fi
 
@@ -260,7 +279,11 @@ if [ -n "$CLOUDINIT_SSH_KEY_FILE" ]; then
 fi
 
 if [ "$CUSTOMIZE_CLOUDINIT" = true ] && [ -n "$CLOUDINIT_PASSWORD" ]; then
-    echo "Warning: Cloud-Init default password will be stored in PLAINTEXT in each VM's Proxmox config (qm config <vmid>). Prefer SSH keys where possible." >&2
+    if [[ "$CLOUDINIT_PASSWORD" == \$[156]\$* ]]; then
+        echo "Warning: the Cloud-Init default password hash is stored in each VM's Proxmox config (qm config <vmid>). Prefer SSH keys where possible." >&2
+    else
+        echo "Warning: the Cloud-Init default password is given in plain text here; Proxmox stores a hash of it in each VM's config (qm config <vmid>). Prefer SSH keys, or let build.sh hash it first." >&2
+    fi
 fi
 
 # Parse the build list into SELECTED_DISTROS. "all"/empty selects every released distro; a
@@ -365,12 +388,7 @@ verify_image_checksum() {
     echo "Checksum OK ($algo)"
 }
 
-# --- Temporary VMIDs and VM state helpers ---------------------------------------------
-
-# The temporary VMID used while (re)building the template that belongs at VMID $1.
-temp_vmid_for() {
-    echo $(($1 + PACT_TEMP_VMID_OFFSET))
-}
+# --- VM state helpers -----------------------------------------------------------------
 
 # Check if a VMID already exists
 check_vmid_exists() {
@@ -382,14 +400,60 @@ check_vmid_exists() {
     fi
 }
 
-# True when the VM at $1 is recognisably one PACT created as a temporary build VM: it sits
-# in the reserved temporary range and is named pact-tmp-<vmid> (base builds) or PACT-<distro>
-# (Packer builds). Anything else in that range is somebody else's VM and is never touched.
-is_pact_temp_vm() {
-    local vmid="$1" cfg
-    [ "$vmid" -ge "$PACT_TEMP_VMID_OFFSET" ] || return 1
-    cfg="$(qm config "$vmid" 2>/dev/null)" || return 1
-    grep -Eq '^name: (pact-tmp-|PACT-)' <<< "$cfg"
+# Tags every VM created by this run carries.
+run_tags() {
+    echo "${PACT_TAG};${PACT_TAG_RUN_PREFIX}${PACT_RUN_ID}"
+}
+
+# One tag per line for the VM at $1 (qm config prints them as "tags: a;b").
+vm_tags() {
+    qm config "$1" 2>/dev/null | sed -n 's/^tags: *//p' | head -1 | tr ';, ' '\n'
+}
+
+vm_has_tag() {
+    vm_tags "$1" | grep -Fxq "$2"
+}
+
+# True when the VM at $1 was created by PACT (carries the "pact" tag). Names are never used
+# to decide ownership, so a custom Packer template can name its VMs anything.
+is_pact_vm() {
+    vm_has_tag "$1" "$PACT_TAG"
+}
+
+# Run id recorded in the VM's tags (empty if none).
+vm_run_id() {
+    vm_tags "$1" | sed -n "s/^${PACT_TAG_RUN_PREFIX}//p" | head -1
+}
+
+vm_is_template() {
+    qm config "$1" 2>/dev/null | grep -q '^template: 1'
+}
+
+# VM/CT ids (space separated) whose config references a disk of base template $1 as a
+# linked-clone parent. Looks at every node through the cluster file system; disks of
+# linked clones on LVM-thin, ZFS and Ceph name their base volume (base-<vmid>-disk-N).
+# Linked clones on plain file storage (qcow2 backing files) are not named in the config
+# and are NOT detected.
+linked_clones_of() {
+    local vmid="$1" f id out=""
+    for f in "$PACT_PVE_DIR"/nodes/*/qemu-server/*.conf "$PACT_PVE_DIR"/nodes/*/lxc/*.conf; do
+        [ -f "$f" ] || continue
+        id="$(basename "$f" .conf)"
+        [ "$id" = "$vmid" ] && continue
+        grep -Eq "base-${vmid}-disk-[0-9]+" "$f" && out="$out $id"
+    done
+    echo "${out# }"
+}
+
+# Fail with a clear message if the template at $1 has linked clones (it cannot be replaced
+# while they exist).
+check_no_linked_clones() {
+    local vmid="$1" clones
+    clones="$(linked_clones_of "$vmid")"
+    [ -z "$clones" ] && return 0
+    echo "Error: VMID $vmid cannot be replaced: it has linked clones (VMID $clones)." >&2
+    echo "       Destroy them, or turn them into full clones (qm move-disk / full clone), then run again." >&2
+    return 1
 }
 
 # VMID that was created by this run and is not yet a finished template. It is destroyed by
@@ -408,35 +472,17 @@ discard_pending() {
     fi
 }
 
-# Make sure the temporary VMID for final VMID $1 is free, removing a leftover PACT temporary
-# VM from an interrupted run. Fails if something that is not ours occupies it.
-reclaim_temp_slot() {
-    local temp
-    temp="$(temp_vmid_for "$1")"
-    check_vmid_exists "$temp" || return 0
-    if is_pact_temp_vm "$temp"; then
-        echo "Removing leftover temporary VMID $temp from an interrupted run."
-        qm destroy "$temp" && return 0
-        echo "Error: could not remove leftover temporary VMID $temp." >&2
-        return 1
-    fi
-    echo "Error: temporary VMID $temp is in use by a VM that PACT did not create; refusing to touch it." >&2
-    echo "       Temporary VMIDs are 900000000 + the final VMID; free it or choose another VMID_BASE." >&2
-    return 1
-}
-
 # Replace the template at VMID $2 with the finished template at temporary VMID $1.
-# $3 = name for the final template (empty: keep the temporary VM's name), $4 = optional
-# description. Proxmox cannot renumber a
-# VM, so: destroy the old template, full-clone the temporary one to the final VMID, mark it
-# as a template and remove the temporary VM. If the clone fails after the old template is
-# gone, the finished replacement is kept at the temporary VMID and the message says how to
-# finish by hand.
+# $3 = name for the final template (empty: keep the temporary VM's name), $4 = "true" when
+# the result is a Packer intermediate base. Proxmox cannot renumber a VM, so: destroy the old
+# template, full-clone the temporary one to the final VMID, tag it, mark it as a template and
+# remove the temporary VM. If the clone fails after the old template is gone, the finished
+# replacement is kept at the temporary VMID (the next run completes the promotion).
 promote_template() {
-    local temp="$1" final="$2" name="$3" description="${4:-}"
+    local temp="$1" final="$2" name="${3:-}" intermediate="${4:-false}" tags
     local -a clone_args
 
-    if [ "$temp" != "$(temp_vmid_for "$final")" ]; then
+    if [ "$temp" != "$(pact_temp_vmid "$final")" ]; then
         echo "Error: refusing to promote VMID $temp to $final (not its temporary VMID)." >&2
         return 1
     fi
@@ -452,8 +498,11 @@ promote_template() {
             return 1
         fi
     fi
+    tags="$(run_tags)"
+    [ "$intermediate" = true ] && tags="${tags};${PACT_TAG_INTERMEDIATE}"
 
     if check_vmid_exists "$final"; then
+        check_no_linked_clones "$final" || return 1
         echo "Replacing template at VMID $final"
         if ! qm destroy "$final"; then
             echo "Error: could not remove the existing VMID $final; it is unchanged and the replacement is kept at VMID $temp." >&2
@@ -461,14 +510,15 @@ promote_template() {
         fi
     fi
 
+    # --full 1 always: a linked clone of the temporary template would die with it.
     clone_args=(clone "$temp" "$final" --name "$name" --full 1)
-    [ -n "$description" ] && clone_args+=(--description "$description")
     PENDING_VMID="$final"
-    if ! qm "${clone_args[@]}" || ! qm template "$final"; then
+    if ! qm "${clone_args[@]}" || ! qm set "$final" --tags "$tags" || ! qm template "$final"; then
         discard_pending
         echo "Error: could not move the new template into VMID $final. The previous template there has" >&2
         echo "       already been removed, but the finished replacement is intact at VMID $temp." >&2
-        echo "       To finish by hand: qm clone $temp $final --name $name --full 1 && qm template $final && qm destroy $temp" >&2
+        echo "       Run again to complete the promotion, or by hand:" >&2
+        echo "       qm clone $temp $final --name $name --full 1 && qm template $final && qm destroy $temp" >&2
         return 1
     fi
     PENDING_VMID=""
@@ -479,12 +529,50 @@ promote_template() {
     echo "Template $name is now at VMID $final"
 }
 
+# Make the temporary VMID for final VMID $1 usable. $2 = "base" or "packer" (what the
+# template at $1 is); $3 = "resume" to finish an interrupted promotion, "discard" to
+# only remove leftovers.
+#   - free: nothing to do
+#   - not tagged "pact", or tagged with this run's id: refused, never touched
+#   - a finished template while the final VMID is missing: this is the only copy of a
+#     replacement whose promotion was interrupted, so (with "resume") finish the promotion
+#   - anything else owned by PACT (an unfinished build of an earlier run, or a stale copy
+#     while the final template still exists): removed
+# The caller holds the host lock, so a PACT VM of another run cannot be live.
+reclaim_temp_slot() {
+    local final="$1" kind="$2" mode="$3" temp rid intermediate=false
+    temp="$(pact_temp_vmid "$final")"
+    check_vmid_exists "$temp" || return 0
+    if ! is_pact_vm "$temp"; then
+        echo "Error: temporary VMID $temp is in use by a VM that PACT did not create (no '$PACT_TAG' tag); refusing to touch it." >&2
+        echo "       Temporary VMIDs are 900000000 + the final VMID. If it is a leftover of a custom Packer build, remove it with: qm destroy $temp" >&2
+        return 1
+    fi
+    rid="$(vm_run_id "$temp")"
+    if [ -n "$rid" ] && [ "$rid" = "$PACT_RUN_ID" ]; then
+        echo "Error: temporary VMID $temp belongs to this run; refusing to reclaim it." >&2
+        return 1
+    fi
+    if [ "$mode" = resume ] && vm_is_template "$temp" && ! check_vmid_exists "$final"; then
+        [ "$kind" = base ] && vm_has_tag "$temp" "$PACT_TAG_INTERMEDIATE" && intermediate=true
+        echo "VMID $final is missing but a finished replacement exists at $temp (interrupted run); completing the promotion."
+        promote_template "$temp" "$final" "" "$intermediate"
+        return $?
+    fi
+    echo "Removing leftover temporary VMID $temp from an earlier run."
+    qm destroy "$temp" && return 0
+    echo "Error: could not remove leftover temporary VMID $temp." >&2
+    return 1
+}
+
 # Create the VM at $1 and turn it into a finished template. Every qm step is checked; the
 # caller destroys the VM via discard_pending when this returns non-zero.
 build_vm() {
-    local vmid="$1" name="$2" image="$3" storage="$4" description="$5"
+    local vmid="$1" name="$2" image="$3" storage="$4" tags
+    tags="$(run_tags)"
+    [ "$RUN_PACKER" = true ] && tags="${tags};${PACT_TAG_INTERMEDIATE}"
 
-    if ! qm create "$vmid" --name "$name" --ostype l26; then
+    if ! qm create "$vmid" --name "$name" --ostype l26 --tags "$tags"; then
         echo "Error: qm create failed for VMID $vmid" >&2
         return 1
     fi
@@ -506,13 +594,11 @@ build_vm() {
         || { echo "Error: failed to enable the guest agent on VMID $vmid" >&2; return 1; }
     qm set "$vmid" --ide3 "${storage}:cloudinit" \
         || { echo "Error: failed to add the Cloud-Init drive to VMID $vmid" >&2; return 1; }
-    if [ -n "$description" ]; then
-        qm set "$vmid" --description "$description" \
-            || { echo "Error: failed to set the description on VMID $vmid" >&2; return 1; }
-    fi
 
     # Optional Cloud-Init defaults (username/password/SSH key) baked into the template so
     # every VM cloned from it picks them up unless overridden in the Proxmox UI at clone time.
+    # build.sh sends the password already hashed; Proxmox keeps a value that is already a
+    # crypt hash as it is and hashes anything else itself.
     if [ "$CUSTOMIZE_CLOUDINIT" = true ]; then
         if [ -n "$CLOUDINIT_USER" ]; then
             qm set "$vmid" --ciuser "$CLOUDINIT_USER" \
@@ -545,16 +631,8 @@ create_template() {
     local checksum_url="$6"
     local checksum_algo="$7"
     local image="$WORKING_DIR/$filename"
-    local description="" target="$vmid" temp
-
-    # With Packer, the base template is only an intermediate: mark it so an interrupted run's
-    # leftover can be recognised and replaced by the next run (see manage_vmid_lifecycle).
-    if [ "$RUN_PACKER" = true ]; then
-        description="PACT intermediate base template (${PACT_INTERMEDIATE_MARK}), removed after Packer customization"
-    fi
-
-    temp="$(temp_vmid_for "$vmid")"
-    reclaim_temp_slot "$vmid" || return 1
+    local temp
+    temp="$(pact_temp_vmid "$vmid")"
 
     echo "Downloading the image from $download_url"
     # -f fails (non-zero) on an HTTP error page instead of saving it as the disk image;
@@ -587,34 +665,33 @@ create_template() {
     # Replacing an existing template (only reachable when manage_vmid_lifecycle allowed it):
     # build the new one at the temporary VMID so the old one stays intact until the end.
     if check_vmid_exists "$vmid"; then
-        target="$temp"
         echo "Building replacement for $template_name at temporary VMID $temp (existing VMID $vmid stays until it is complete)"
-        build_vm "$target" "pact-tmp-${vmid}" "$image" "$proxmox_storage" "$description" || { discard_pending; return 1; }
-        promote_template "$target" "$vmid" "$template_name" "$description" || return 1
+        build_vm "$temp" "$template_name" "$image" "$proxmox_storage" || { discard_pending; return 1; }
+        promote_template "$temp" "$vmid" "$template_name" "$RUN_PACKER" || return 1
     else
         echo "Creating template $template_name (VMID: $vmid)"
-        build_vm "$vmid" "$template_name" "$image" "$proxmox_storage" "$description" || { discard_pending; return 1; }
+        build_vm "$vmid" "$template_name" "$image" "$proxmox_storage" || { discard_pending; return 1; }
     fi
 }
 
 # Decide whether the template at $1 (and, with Packer, $1+100) may be built. Without
 # --rebuild-templates an existing VMID is an error (nothing is changed). With it, the
 # existing VMs are left in place here: create_template replaces them only after the
-# replacement is complete. Returning 0 with an existing VM at $1 therefore means it will be
-# replaced.
+# replacement is complete. Returning 0 with an existing VM at $1 therefore means it will
+# be replaced.
 manage_vmid_lifecycle() {
-    local vmid="$1" cfg
+    local vmid="$1" rid
 
     if [ "$REBUILD_TEMPLATES" = true ]; then
         return 0
     fi
 
     if check_vmid_exists "$vmid"; then
-        # With Packer, a base template carrying the intermediate mark is a leftover of an
-        # interrupted run (it is removed once Packer succeeds); replace it rather than
+        # With Packer, a base carrying the intermediate tag from another run is a leftover
+        # of an interrupted run (it is removed once Packer succeeds); replace it rather than
         # blocking the next run. Any other VM is never replaced without --rebuild-templates.
-        cfg="$(qm config "$vmid" 2>/dev/null)"
-        if [ "$RUN_PACKER" = true ] && grep -q "$PACT_INTERMEDIATE_MARK" <<< "$cfg"; then
+        rid="$(vm_run_id "$vmid")"
+        if [ "$RUN_PACKER" = true ] && vm_has_tag "$vmid" "$PACT_TAG_INTERMEDIATE" && [ "$rid" != "$PACT_RUN_ID" ]; then
             echo "VMID $vmid is a leftover intermediate template from an interrupted run; replacing it."
         else
             echo "Error: VMID $vmid is already in use. Use --rebuild-templates to replace it, or choose a different VMID_BASE." >&2
@@ -631,6 +708,34 @@ manage_vmid_lifecycle() {
     return 0
 }
 
+# Everything that can be checked before the first download, for every selected distro:
+# temporary VMIDs are free or reclaimable (finishing an interrupted promotion if needed),
+# existing VMIDs may be replaced, and templates about to be replaced have no linked clones.
+preflight_all() {
+    local distro_config distro_id distro_name offset vmid
+    for distro_config in "${DISTRO_METADATA[@]}"; do
+        IFS='|' read -r distro_id distro_name offset _ <<< "$distro_config"
+        [[ " $SELECTED_DISTROS " == *" $distro_id "* ]] || continue
+        vmid=$((VMID_BASE + offset))
+        reclaim_temp_slot "$vmid" base resume || return 1
+        if [ "$RUN_PACKER" = true ]; then
+            reclaim_temp_slot "$((vmid + 100))" packer resume || return 1
+        fi
+    done
+    for distro_config in "${DISTRO_METADATA[@]}"; do
+        IFS='|' read -r distro_id distro_name offset _ <<< "$distro_config"
+        [[ " $SELECTED_DISTROS " == *" $distro_id "* ]] || continue
+        vmid=$((VMID_BASE + offset))
+        manage_vmid_lifecycle "$vmid" || return 1
+        if check_vmid_exists "$vmid"; then
+            check_no_linked_clones "$vmid" || return 1
+        fi
+        if [ "$RUN_PACKER" = true ] && check_vmid_exists "$((vmid + 100))"; then
+            check_no_linked_clones "$((vmid + 100))" || return 1
+        fi
+    done
+}
+
 # Private working directory for downloaded images, created fresh for every run with
 # mktemp so concurrent runs (and other tools) never share it, and so we never touch a
 # directory we did not create. Absolute path so `qm ... import-from` resolves correctly no
@@ -638,7 +743,6 @@ manage_vmid_lifecycle() {
 # next to this script by default (build.sh puts the script in its own per-run directory
 # under the login directory) rather than in a possibly small /tmp; set PACT_WORK_BASE to
 # use another location with enough free space.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_BASE="${PACT_WORK_BASE:-$SCRIPT_DIR}"
 if ! WORKING_DIR="$(mktemp -d "$WORK_BASE/pact_images.XXXXXX")"; then
     echo "Error: could not create a working directory under $WORK_BASE (set PACT_WORK_BASE to a writable path with free space)." >&2
@@ -647,7 +751,8 @@ fi
 # The downloaded cloud images are imported into Proxmox storage during template creation,
 # so remove them (and the working dir) when we exit - on success or failure. Only the
 # directory created above is ever removed. A VM still pending at exit (interrupted run) is
-# destroyed too, so an interrupt cannot leave a half-built VM behind.
+# destroyed too, so an interrupt cannot leave a half-built VM behind. (A signal is handled
+# once the qm command that is running at that moment returns.)
 cleanup_on_exit() {
     discard_pending
     rm -rf "$WORKING_DIR"
@@ -667,31 +772,24 @@ fi
 # Host-level lock: VMIDs are a host-wide resource, so two runs (even from different
 # working directories or users) must not create/destroy templates at the same time. A
 # second run waits for the first to finish (up to PACT_LOCK_TIMEOUT seconds, default 3600)
-# and then fails with a clear message; waiting is friendlier than failing at once because
-# a queued run (e.g. a scheduled rebuild) just proceeds when the host is free.
-# PACT_LOCK_FILE overrides the lock file location (used by the tests).
-LOCK_FILE="${PACT_LOCK_FILE:-}"
-if [ -z "$LOCK_FILE" ]; then
-    for _lockdir in /run/lock /var/lock "${TMPDIR:-/tmp}"; do
-        if [ -d "$_lockdir" ] && [ -w "$_lockdir" ]; then
-            LOCK_FILE="$_lockdir/pact-proxmox.lock"
-            break
-        fi
-    done
-fi
-if [ -z "$LOCK_FILE" ]; then
-    echo "Error: no writable directory for the run lock (tried /run/lock, /var/lock, TMPDIR)." >&2
-    exit 1
-fi
-if ! exec 9>>"$LOCK_FILE"; then
-    echo "Error: cannot open lock file $LOCK_FILE" >&2
-    exit 1
-fi
-if ! flock -n 9; then
-    echo "Another PACT template build is running on this host; waiting for it to finish..."
-    if ! flock -w "${PACT_LOCK_TIMEOUT:-3600}" 9; then
-        echo "Error: timed out waiting for the other PACT run to finish (lock: $LOCK_FILE)." >&2
+# and then fails with a clear message. When build.sh drives this script it holds the lock
+# itself for its whole run (build and Packer phases) and sets PACT_LOCK_HELD=1, so this
+# script does not take it again.
+if [ -z "${PACT_LOCK_HELD:-}" ]; then
+    if ! LOCK_FILE="$(pact_lock_file)"; then
+        echo "Error: no writable directory for the run lock (tried /run/lock, /var/lock, TMPDIR)." >&2
         exit 1
+    fi
+    if ! exec 9>>"$LOCK_FILE"; then
+        echo "Error: cannot open lock file $LOCK_FILE" >&2
+        exit 1
+    fi
+    if ! flock -n 9; then
+        echo "Another PACT template build is running on this host; waiting for it to finish..."
+        if ! flock -w "${PACT_LOCK_TIMEOUT:-3600}" 9; then
+            echo "Error: timed out waiting for the other PACT run to finish (lock: $LOCK_FILE)." >&2
+            exit 1
+        fi
     fi
 fi
 
@@ -700,21 +798,34 @@ fi
 # Remove the temporary VM for final VMID $DISCARD_TEMP if a PACT temporary VM is there
 # (leftover of an interrupted or failed Packer build); a no-op when it does not exist.
 if [ -n "$DISCARD_TEMP" ]; then
-    reclaim_temp_slot "$DISCARD_TEMP" || exit 1
+    reclaim_temp_slot "$DISCARD_TEMP" packer discard || exit 1
     exit 0
 fi
 
-# Move a finished Packer template from its temporary VMID into place.
+# Move a finished Packer template from its temporary VMID into place. The temporary VM is
+# tagged first (a custom Packer template may not have done it), so a promotion that is
+# interrupted can be recognised and resumed by the next run.
 if [ -n "$PROMOTE_FROM" ] || [ -n "$PROMOTE_TO" ]; then
     if [ -z "$PROMOTE_FROM" ] || [ -z "$PROMOTE_TO" ]; then
         echo "Error: --promote-from and --promote-to must be given together." >&2
         exit 1
     fi
-    promote_template "$PROMOTE_FROM" "$PROMOTE_TO" "$PROMOTE_NAME" "$PROMOTE_DESCRIPTION" || exit 1
+    if [ "$PROMOTE_FROM" != "$(pact_temp_vmid "$PROMOTE_TO")" ]; then
+        echo "Error: refusing to promote VMID $PROMOTE_FROM to $PROMOTE_TO (not its temporary VMID)." >&2
+        exit 1
+    fi
+    if check_vmid_exists "$PROMOTE_FROM" && ! qm set "$PROMOTE_FROM" --tags "$(run_tags)"; then
+        echo "Error: could not tag the Packer template at VMID $PROMOTE_FROM." >&2
+        exit 1
+    fi
+    promote_template "$PROMOTE_FROM" "$PROMOTE_TO" "$PROMOTE_NAME" false || exit 1
     exit 0
 fi
 
 # --- Build mode ------------------------------------------------------------------------
+
+# Everything that can fail cheaply is checked before the first download.
+preflight_all || exit 1
 
 # virt-customize (libguestfs-tools) is needed to install the guest agent into the image.
 # Only install it when it is missing, and stop with a clear message if that fails.
@@ -747,12 +858,7 @@ for distro_config in "${DISTRO_METADATA[@]}"; do
     vmid=$((VMID_BASE + offset))
     template_name="Template-${distro_name}"
 
-    # Handle VMID lifecycle (validate; existing VMs are only replaced after the new one is built)
-    if ! manage_vmid_lifecycle "$vmid"; then
-        exit 1
-    fi
-
-    # Build the template
+    # Build the template (existing VMs are only replaced after the new one is built)
     echo "Creating base ${distro_name} Template"
     if ! create_template "$vmid" "$template_name" "$filename" "$url" "$PROXMOX_STORAGE" "$checksum_url" "$checksum_algo"; then
         echo "Error: failed to build ${distro_name} template (VMID $vmid). Aborting." >&2

@@ -62,7 +62,7 @@
 #   --skip-checksum-verify         Skip verifying downloaded images against published checksums
 #   --customize-cloudinit          Bake Cloud-Init defaults (username/password/SSH key) into templates
 #   --cloudinit-user=USER          Cloud-Init default username (requires --customize-cloudinit)
-#   --cloudinit-password=PASS      Cloud-Init default password (plaintext in the VM config; SSH keys are safer)
+#   --cloudinit-password=PASS      Cloud-Init default password (hashed before it is sent; SSH keys are safer)
 #   --cloudinit-ssh-keys=KEY       Literal SSH public key to inject (mutually exclusive with the file variant below)
 #   --cloudinit-ssh-key-file=PATH  Local path to a file of SSH public keys, one per line
 #   --help                         Show help message
@@ -89,7 +89,7 @@
 #   SKIP_CHECKSUM_VERIFY           Skip image checksum verification (true/false, default: false)
 #   CUSTOMIZE_CLOUDINIT            Bake Cloud-Init defaults into templates (true/false, default: false)
 #   CLOUDINIT_USER                 Cloud-Init default username (optional, requires CUSTOMIZE_CLOUDINIT=true)
-#   CLOUDINIT_PASSWORD             Cloud-Init default password (optional; stored in plaintext by Proxmox)
+#   CLOUDINIT_PASSWORD             Cloud-Init default password (optional; hashed before it is sent, the hash is stored by Proxmox)
 #   CLOUDINIT_SSH_KEYS             Literal SSH public key(s) to inject (optional, one per line)
 #   CLOUDINIT_SSH_KEY_FILE         Path to a file of SSH public keys (optional, overrides CLOUDINIT_SSH_KEYS)
 #
@@ -101,6 +101,9 @@
 
 # Generate a unique working directory name to avoid conflicts
 WORK_DIR_NAME="pact_build_$(date +%s)_${RANDOM}"
+
+# Identifies this run in the tags of every VM it creates (build and Packer phases alike).
+PACT_RUN_ID="$(date +%s)${RANDOM}"
 
 # Number of CLI args the user passed (used to decide whether to show the bootstrap prompt).
 PACT_ARGC=$#
@@ -123,16 +126,21 @@ PACT_TMP_FILES=()
 PACT_BOOTSTRAP_DIR=""
 cleanup() {
     [ "${#PACT_TMP_FILES[@]}" -gt 0 ] && rm -f "${PACT_TMP_FILES[@]}"
+    # Release the host lock and remove the per-run directory (defined further down).
+    declare -F release_run >/dev/null && release_run
     [ -n "$PACT_BOOTSTRAP_DIR" ] && rm -rf "$PACT_BOOTSTRAP_DIR"
 }
 trap cleanup EXIT
+# A signal ends the run through the EXIT trap, which closes the connection to the Proxmox
+# host; the host side notices and cleans up (see run_proxmox_sh).
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 # Clone vs standalone. When standalone, download the companion files into a temp working
 # tree and cd into it so the rest of the script behaves exactly as it would from a clone.
 if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/proxmox.sh" ]; then
-    RUNNING_FROM_CLONE=true
+    :   # running from a clone: companion files are right here
 else
-    RUNNING_FROM_CLONE=false
     PACT_BOOTSTRAP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pact_bootstrap.XXXXXX")"
     echo "Bootstrapping companion files from $PACT_BASE_URL ..."
     mkdir -p "$PACT_BOOTSTRAP_DIR/Scripts" \
@@ -142,6 +150,8 @@ else
     for _f in Scripts/proxmox.sh \
               Scripts/tui.sh \
               Scripts/answerfile.sh \
+              Scripts/pact-common.sh \
+              Scripts/pact-remote.sh \
               Packer/Templates/universal.pkr.hcl \
               Ansible/Playbooks/image_customizations.yml \
               Ansible/Variables/vars.yml; do
@@ -168,6 +178,17 @@ else
     echo "Error: could not find $SCRIPT_DIR/tui.sh" >&2
     exit 1
 fi
+
+# Shared constants/helpers (also shipped to the Proxmox host next to proxmox.sh) and the
+# ssh/scp transport helpers.
+for _lib in pact-common.sh pact-remote.sh; do
+    if [ ! -f "$SCRIPT_DIR/$_lib" ]; then
+        echo "Error: could not find $SCRIPT_DIR/$_lib" >&2
+        exit 1
+    fi
+    # shellcheck source=/dev/null
+    source "$SCRIPT_DIR/$_lib"
+done
 
 # Answerfile loader: answerfiles are parsed as data (allowlisted KEY=value lines), never
 # sourced, so an answerfile or a downloaded URL can't run code.
@@ -424,7 +445,7 @@ generate_ssh_key() {
 prompt_cloudinit_values() {
     ask CLOUDINIT_USER "Cloud-Init username (blank keeps the image's default user)" "" cloudinit_user
 
-    tui_warn "A Cloud-Init password is stored in PLAINTEXT in the Proxmox VM config (qm config); SSH keys are safer."
+    tui_warn "A Cloud-Init password is stored (as a hash) in the Proxmox VM config (qm config) and can be cracked by anyone who can read it; SSH keys are safer."
     ask_secret CLOUDINIT_PASSWORD "Cloud-Init password (blank to skip)" cloudinit_password
 
     local choice="" keyfile=""
@@ -487,7 +508,7 @@ Options:
                              checksum (verification is on by default).
   --customize-cloudinit      Bake Cloud-Init defaults (username/password/SSH key) into the templates.
   --cloudinit-user=USER      Cloud-Init default username (with --customize-cloudinit).
-  --cloudinit-password=PASS  Cloud-Init default password (plaintext in the VM config; SSH keys are safer).
+  --cloudinit-password=PASS  Cloud-Init default password (hashed before it is sent; SSH keys are safer).
   --cloudinit-ssh-keys=KEY   Literal SSH public key to inject (mutually exclusive with --cloudinit-ssh-key-file).
   --cloudinit-ssh-key-file=PATH  Local path to a file of SSH public keys, one per line.
   --help                     Show this help and exit
@@ -733,8 +754,10 @@ if [ "$INTERACTIVE_MODE" = true ]; then
     BUILD_VALID=false
     while [ "$BUILD_VALID" = false ]; do
         ask build_input "Distros to build (comma-separated)" "all" distros
-        BUILD_DISTROS="${build_input:-all}"
-        if SELECTED_DISTROS="$(expand_selected "$BUILD_DISTROS")"; then
+        BUILD_DISTROS="$(pact_normalise_distros "${build_input:-all}")"
+        if ! [[ "$BUILD_DISTROS" =~ $PACT_RE_DISTROS ]]; then
+            tui_warn "Use comma-separated names such as debian12,ubuntu2404 (letters and digits only)."
+        elif SELECTED_DISTROS="$(expand_selected "$BUILD_DISTROS")"; then
             BUILD_VALID=true
         fi
     done
@@ -893,7 +916,7 @@ fi
 if [ "$INTERACTIVE_MODE" = false ]; then
     if [ -z "$BUILD_DISTROS" ] && [ -t 0 ]; then
         ask _bd "Which distros to build? (all, a family, or e.g. debian12,ubuntu2404)" "all" distros
-        BUILD_DISTROS="${_bd:-all}"
+        BUILD_DISTROS="$(pact_normalise_distros "${_bd:-all}")"
     fi
     if [ "$DRY_RUN" = false ] && [ "$PROXMOX_IS_REMOTE" = true ] && [ -z "$SSH_PRIVATE_KEY_PATH" ] && [ -z "${PROXMOX_SSH_PASSWORD:-}" ] && [ -t 0 ]; then
         ask_secret PROXMOX_SSH_PASSWORD "SSH password for $PROXMOX_SSH_USER@$PROXMOX_HOST" ssh_password
@@ -917,29 +940,30 @@ invalid_input() {
     echo "Error: invalid $1: '$2' ($3)" >&2
     exit 1
 }
+BUILD_DISTROS="$(pact_normalise_distros "$BUILD_DISTROS")"
 if [ "$PROXMOX_IS_REMOTE" = true ]; then
-    [[ "$PROXMOX_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$ ]] \
+    [[ "$PROXMOX_HOST" =~ $PACT_RE_HOST ]] \
         || invalid_input "Proxmox host" "$PROXMOX_HOST" "letters, digits, '.', '-', ':' only; must not start with '-'"
-    [[ "$PROXMOX_SSH_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]] \
+    [[ "$PROXMOX_SSH_USER" =~ $PACT_RE_USER ]] \
         || invalid_input "SSH user (PROXMOX_SSH_USER)" "$PROXMOX_SSH_USER" "letters, digits, '_', '.', '-' only; up to 32 characters; must not start with a digit or '-'"
 fi
-[[ "$PROXMOX_STORAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] \
+[[ "$PROXMOX_STORAGE" =~ $PACT_RE_STORAGE ]] \
     || invalid_input "storage pool (PROXMOX_STORAGE)" "$PROXMOX_STORAGE" "letters, digits, '.', '_', '-' only"
 if [ "$RUN_PACKER" = true ]; then
-    [[ "$PROXMOX_TARGET_NODE" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$ ]] \
+    [[ "$PROXMOX_TARGET_NODE" =~ $PACT_RE_NODE ]] \
         || invalid_input "target node (PROXMOX_TARGET_NODE)" "$PROXMOX_TARGET_NODE" "letters, digits, '.', '-' only"
 fi
-[[ -z "$BUILD_DISTROS" || "$BUILD_DISTROS" =~ ^[a-z0-9]+(,[a-z0-9]+)*$ ]] \
-    || invalid_input "distro list (BUILD_DISTROS)" "$BUILD_DISTROS" "comma-separated lowercase names such as debian12,ubuntu2404"
+[[ -z "$BUILD_DISTROS" || "$BUILD_DISTROS" =~ $PACT_RE_DISTROS ]] \
+    || invalid_input "distro list (BUILD_DISTROS)" "$BUILD_DISTROS" "comma-separated names such as debian12,ubuntu2404"
 if [ -n "$CLOUDINIT_USER" ]; then
-    [[ "$CLOUDINIT_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]] \
+    [[ "$CLOUDINIT_USER" =~ $PACT_RE_USER ]] \
         || invalid_input "Cloud-Init user (CLOUDINIT_USER)" "$CLOUDINIT_USER" "letters, digits, '_', '.', '-' only; up to 32 characters; must not start with a digit or '-'"
 fi
 # VMIDs: Proxmox allows 100 and up. PACT uses VMID_BASE + offset (+100 with Packer) and, while
-# replacing a template, a temporary VMID of 900000000 + that VMID, so VMID_BASE is capped so
-# every one of those stays valid and the ranges can never overlap.
-if ! [[ "$VMID_BASE" =~ ^[1-9][0-9]{2,7}$ ]] || [ "$VMID_BASE" -gt 99999000 ]; then
-    echo "Error: VMID base must be an integer between 100 and 99999000 (got '$VMID_BASE')." >&2
+# replacing a template, a temporary VMID of 900000000 + that VMID (see pact-common.sh), so
+# VMID_BASE is capped so every one of those stays valid and the ranges can never overlap.
+if ! pact_valid_vmid_base "$VMID_BASE"; then
+    echo "Error: VMID base must be an integer between $PACT_VMID_MIN and $PACT_VMID_BASE_MAX (got '$VMID_BASE')." >&2
     echo "Set it via PACT_VMID_BASE, the answerfile (VMID_BASE=), or interactive mode." >&2
     exit 1
 fi
@@ -1050,100 +1074,149 @@ fi
 ################### PROXMOX SSH/SCP HELPERS
 #####################################################################################
 
-# ssh/scp options. Host keys are trusted on first use (accept-new): an unknown host is added
-# to known_hosts, a CHANGED key is refused. The user's ~/.ssh/known_hosts is used unless
-# --ssh-known-hosts-path / PACT_SSH_KNOWN_HOSTS_PATH / SSH_KNOWN_HOSTS_PATH names a file.
-SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
-[ -n "$SSH_KNOWN_HOSTS_PATH" ] && SSH_OPTS+=(-o "UserKnownHostsFile=$SSH_KNOWN_HOSTS_PATH")
-[ -n "$SSH_PRIVATE_KEY_PATH" ] && SSH_OPTS=(-i "$SSH_PRIVATE_KEY_PATH" "${SSH_OPTS[@]}")
+pact_ssh_init
 
-# Run a command on the Proxmox host over SSH, using key or password auth automatically.
-# The arguments are joined by ssh into ONE string that the remote shell parses, so callers
-# must pass either a complete shell snippet as a single argument or use pve_run, which
-# quotes every word. With no arguments ssh runs the login shell reading commands from stdin.
-# The password goes to sshpass through the SSHPASS variable (sshpass -e), set only for that
-# one command: it never appears on a command line.
-pve_ssh() {
-    # shellcheck disable=SC2029  # the remote command is meant to be expanded here, already quoted by the caller
-    if [ -n "$SSH_PRIVATE_KEY_PATH" ]; then
-        ssh "${SSH_OPTS[@]}" "$PROXMOX_SSH_USER@$PROXMOX_HOST" "$@"
+# --- One run, one lock ---------------------------------------------------------------
+# The whole run (template build AND the Packer phase) happens under ONE host-wide lock, so
+# another PACT run on the same host can never delete or reuse VMs this run is working with.
+#   remote: a dedicated ssh session on the host takes flock and keeps it for as long as this
+#           client keeps the session's stdin open; if this client dies the lock is released
+#           (after any running proxmox.sh has finished cleaning up).
+#   local:  this process holds the flock directly.
+# proxmox.sh is told (PACT_LOCK_HELD=1) that the lock is already held.
+RUN_DIR="./$WORK_DIR_NAME"      # per-run working directory (local, or on the Proxmox host)
+RUN_READY=false
+LOCK_FD=""
+LOCK_OUT_FD=""
+LOCK_PID=""
+LOCK_TMP=""
+
+# Script run (bash -c) on the host by the lock-holding session. $1 = run directory,
+# $2 = seconds to wait for the lock.
+read -r -d '' REMOTE_LOCK_SCRIPT <<'EOS'
+dir=$1; wait_s=$2
+. "$dir/pact-common.sh" || exit 1
+lockfile=$(pact_lock_file) || { echo "Error: no writable directory for the run lock" >&2; exit 1; }
+exec 9>>"$lockfile" || exit 1
+trap 'i=0; while [ "$i" -lt 600 ]; do a=0; for f in "$dir"/run.*.pid; do [ -e "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && a=1; done; [ "$a" = 0 ] && break; i=$((i+1)); sleep 1; done; rm -rf "$dir"' EXIT
+if ! flock -n 9; then
+    echo "Another PACT run holds the lock on this host; waiting for it to finish..." >&2
+    flock -w "$wait_s" 9 || { echo "Error: timed out waiting for the other PACT run (lock: $lockfile)" >&2; exit 3; }
+fi
+echo PACT_LOCKED
+cat >/dev/null
+EOS
+
+# Script run (bash -c) on the host for every proxmox.sh call: $1 = run directory, then the
+# proxmox.sh arguments. The Cloud-Init values arrive on stdin (so they are not in any
+# command line). Stdin then stays open for the whole call: when the client goes away it
+# reaches end-of-file, and the watcher stops proxmox.sh, whose exit trap removes any VM
+# it was still building.
+read -r -d '' REMOTE_RUN_SCRIPT <<'EOS'
+dir=$1; shift
+IFS= read -r PACT_CI_USER_B64
+IFS= read -r PACT_CI_PASSWORD_B64
+IFS= read -r PACT_CI_SSHKEYS_B64
+export PACT_CI_USER_B64 PACT_CI_PASSWORD_B64 PACT_CI_SSHKEYS_B64
+exec 3<&0
+pidf="$dir/run.$$.pid"
+"$dir/proxmox.sh" "$@" </dev/null &
+pid=$!
+echo "$pid" > "$pidf"
+( cat <&3 >/dev/null 2>&1; [ -e "$pidf" ] && kill -TERM "$(cat "$pidf")" 2>/dev/null ) >/dev/null 2>&1 &
+wait "$pid"
+rc=$?
+rm -f "$pidf"
+exit "$rc"
+EOS
+
+# Prepare the per-run directory (proxmox.sh + pact-common.sh) and take the lock.
+setup_run() {
+    local wait_s=$(( ${PACT_LOCK_TIMEOUT:-3600} ))
+    if [ "$PROXMOX_IS_REMOTE" = true ]; then
+        # The files are copied from this checkout (or bootstrap directory), never fetched
+        # from a moving ref, so the host runs exactly the version this build.sh belongs to.
+        pve_run mkdir -p "$RUN_DIR" || return 1
+        RUN_READY=true
+        pve_scp "$SCRIPT_DIR/proxmox.sh" "$RUN_DIR/" || return 1
+        pve_scp "$SCRIPT_DIR/pact-common.sh" "$RUN_DIR/" || return 1
+        pve_run chmod +x "$RUN_DIR/proxmox.sh" || return 1
+        LOCK_TMP="$(mktemp -d)" || return 1
+        mkfifo "$LOCK_TMP/in" "$LOCK_TMP/out" || return 1
+        pve_run bash -c "$REMOTE_LOCK_SCRIPT" pact-lock "$RUN_DIR" "$wait_s" < "$LOCK_TMP/in" > "$LOCK_TMP/out" &
+        LOCK_PID=$!
+        exec {LOCK_FD}> "$LOCK_TMP/in"
+        exec {LOCK_OUT_FD}< "$LOCK_TMP/out"
+        local line=""
+        if ! read -r -t $((wait_s + 60)) -u "$LOCK_OUT_FD" line || [ "$line" != PACT_LOCKED ]; then
+            echo "Error: could not take the run lock on $PROXMOX_HOST." >&2
+            return 1
+        fi
     else
-        SSHPASS="$PROXMOX_SSH_PASSWORD" sshpass -e ssh "${SSH_OPTS[@]}" "$PROXMOX_SSH_USER@$PROXMOX_HOST" "$@"
+        mkdir -p "$RUN_DIR" || return 1
+        RUN_READY=true
+        cp "$SCRIPT_DIR/proxmox.sh" "$SCRIPT_DIR/pact-common.sh" "$RUN_DIR/" || return 1
+        chmod +x "$RUN_DIR/proxmox.sh"
+        local lockfile
+        lockfile="$(pact_lock_file)" || { echo "Error: no writable directory for the run lock." >&2; return 1; }
+        exec {LOCK_FD}>> "$lockfile" || return 1
+        if ! flock -n "$LOCK_FD"; then
+            echo "Another PACT run holds the lock on this host; waiting for it to finish..." >&2
+            flock -w "$wait_s" "$LOCK_FD" || { echo "Error: timed out waiting for the other PACT run (lock: $lockfile)" >&2; return 1; }
+        fi
     fi
 }
 
-# Run a command with arguments on the Proxmox host; each word is shell-quoted (printf %q) so
-# the remote shell sees exactly the arguments given here and nothing is re-parsed.
-pve_run() {
-    local cmd
-    printf -v cmd '%q ' "$@"
-    pve_ssh "$cmd"
-}
-
-# Copy a local file to the Proxmox host over SCP (key or password auth).
-pve_scp() {
-    local src="$1" dest="$2"
-    if [ -n "$SSH_PRIVATE_KEY_PATH" ]; then
-        scp "${SSH_OPTS[@]}" "$src" "$PROXMOX_SSH_USER@$PROXMOX_HOST:$dest"
-    else
-        SSHPASS="$PROXMOX_SSH_PASSWORD" sshpass -e scp "${SSH_OPTS[@]}" "$src" "$PROXMOX_SSH_USER@$PROXMOX_HOST:$dest"
+# Release the lock and remove the per-run directory (also the EXIT trap's job).
+release_run() {
+    pve_stream_close
+    if [ -n "$LOCK_FD" ]; then
+        exec {LOCK_FD}>&-
+        LOCK_FD=""
     fi
+    if [ -n "$LOCK_PID" ]; then
+        # The lock session ends on end-of-file, waits for any proxmox.sh still cleaning up,
+        # removes the run directory and exits.
+        wait "$LOCK_PID" 2>/dev/null
+        LOCK_PID=""
+    fi
+    [ -n "$LOCK_OUT_FD" ] && { exec {LOCK_OUT_FD}<&-; LOCK_OUT_FD=""; }
+    [ -n "$LOCK_TMP" ] && { rm -rf "$LOCK_TMP"; LOCK_TMP=""; }
+    if [ "$RUN_READY" = true ]; then
+        RUN_READY=false
+        if [ "$PROXMOX_IS_REMOTE" = true ]; then
+            pve_run rm -rf "$RUN_DIR" >/dev/null 2>&1 || true
+        else
+            rm -rf "$RUN_DIR"
+        fi
+    fi
+    return 0
 }
 
-# Run proxmox.sh on the Proxmox host (over SSH, or locally) with the given arguments and
-# return its exit status. The script is shipped to a fresh per-call working directory that
-# is removed afterwards. Every argument is quoted with printf %q for the remote shell.
-# Cloud-Init values travel in PACT_CI_*_B64 environment variables, and only for the build
-# call (first argument "build"; use "aux" for the Packer-phase helper calls).
-PROXMOX_RUN_SEQ=0
+# Run proxmox.sh from the per-run directory with the given arguments and return its exit
+# status. $1 = "build" (the Cloud-Init values travel along) or "aux" (Packer-phase helper
+# calls). Remotely, the call is streamed so that if this client disappears the host side
+# stops proxmox.sh, which then removes the VM it was still building.
 run_proxmox_sh() {
     local kind="$1"; shift
-    local rc wd q_args="" q_wd q_env="" q_fetch=":"
-    PROXMOX_RUN_SEQ=$((PROXMOX_RUN_SEQ + 1))
-    wd="${WORK_DIR_NAME}_${PROXMOX_RUN_SEQ}"
-
+    local preamble=""
     if [ "$PROXMOX_IS_REMOTE" = true ]; then
-        printf -v q_wd '%q' "./$wd"
-        printf -v q_args '%q ' "$@"
         if [ "$kind" = build ]; then
-            printf -v q_env 'PACT_CI_USER_B64=%q PACT_CI_PASSWORD_B64=%q PACT_CI_SSHKEYS_B64=%q ' \
-                "$CI_USER_B64" "$CI_PASSWORD_B64" "$CI_SSHKEYS_B64"
-        fi
-        # Put proxmox.sh into a unique working directory on the host and run it there. From a
-        # clone we scp our (possibly locally edited) copy; when bootstrapped we have the host
-        # curl it straight from PACT_BASE_URL (it already needs outbound HTTPS for the images).
-        pve_run mkdir -p "./$wd" || return 1
-        if [ "$RUNNING_FROM_CLONE" = true ]; then
-            pve_scp "$SCRIPT_DIR/proxmox.sh" "./$wd" || { pve_run rm -rf "./$wd"; return 1; }
+            printf -v preamble '%s\n%s\n%s\n' "$CI_USER_B64" "$CI_PASSWORD_B64" "$CI_SSHKEYS_B64"
         else
-            printf -v q_fetch 'curl -fsSL %q -o %q/proxmox.sh' "$PACT_BASE_URL/Scripts/proxmox.sh" "./$wd"
+            preamble=$'\n\n\n'
         fi
-        # The script is fed to a bash on the host through stdin; proxmox.sh itself gets
-        # /dev/null as stdin so nothing it runs can swallow the rest of the script.
-        # shellcheck disable=SC2016  # $proxmox_rc must reach the remote shell unexpanded
-        printf '%s\n' \
-            "$q_fetch || { rm -rf $q_wd; exit 1; }" \
-            "chmod +x $q_wd/proxmox.sh" \
-            "${q_env}$q_wd/proxmox.sh ${q_args}< /dev/null" \
-            'proxmox_rc=$?' \
-            "rm -rf $q_wd" \
-            'exit $proxmox_rc' | pve_ssh bash -s
-        return "${PIPESTATUS[1]}"
+        pve_stream "$preamble" env "PACT_RUN_ID=$PACT_RUN_ID" PACT_LOCK_HELD=1 \
+            bash -c "$REMOTE_RUN_SCRIPT" pact-run "$RUN_DIR" "$@"
+        return $?
     fi
-
-    # Run proxmox.sh locally in a unique working directory
-    mkdir -p "./$wd" || return 1
-    cp "$SCRIPT_DIR/proxmox.sh" "./$wd/" || { rm -rf "./$wd"; return 1; }
-    chmod +x "./$wd/proxmox.sh"
     if [ "$kind" = build ]; then
-        PACT_CI_USER_B64="$CI_USER_B64" PACT_CI_PASSWORD_B64="$CI_PASSWORD_B64" PACT_CI_SSHKEYS_B64="$CI_SSHKEYS_B64" \
-            "./$wd/proxmox.sh" "$@" < /dev/null
+        PACT_RUN_ID="$PACT_RUN_ID" PACT_LOCK_HELD=1 \
+            PACT_CI_USER_B64="$CI_USER_B64" PACT_CI_PASSWORD_B64="$CI_PASSWORD_B64" PACT_CI_SSHKEYS_B64="$CI_SSHKEYS_B64" \
+            "$RUN_DIR/proxmox.sh" "$@" < /dev/null
     else
-        "./$wd/proxmox.sh" "$@" < /dev/null
+        PACT_RUN_ID="$PACT_RUN_ID" PACT_LOCK_HELD=1 "$RUN_DIR/proxmox.sh" "$@" < /dev/null
     fi
-    rc=$?
-    rm -rf "./$wd"
-    return "$rc"
 }
 
 #####################################################################################
@@ -1224,15 +1297,6 @@ start_packer() {
     done
 }
 
-# Temporary VMIDs: while a template is being replaced, the new one is built at
-# 900000000 + its final VMID so the existing template stays untouched until the new one is
-# complete. Read from proxmox.sh so both scripts always agree.
-PACT_TEMP_VMID_OFFSET="$(sed -n 's/^PACT_TEMP_VMID_OFFSET=\([0-9]*\).*/\1/p' "$SCRIPT_DIR/proxmox.sh" | head -1)"
-if ! [[ "$PACT_TEMP_VMID_OFFSET" =~ ^[0-9]+$ ]]; then
-    echo "Error: could not read PACT_TEMP_VMID_OFFSET from $SCRIPT_DIR/proxmox.sh" >&2
-    exit 1
-fi
-
 # Remove the intermediate base template once its Packer template is in place.
 destroy_intermediate() {
     local vmid="$1"
@@ -1244,12 +1308,18 @@ destroy_intermediate() {
     fi
 }
 
+# True when the Packer template file $1 declares variable $2.
+packerfile_declares() {
+    grep -Eq "^[[:space:]]*variable[[:space:]]+\"$2\"" "$1"
+}
+
 #Function that runs a single Packer build with the already-resolved files.
 #
-# The build runs at a temporary VMID; only when it succeeds is it moved into the final VMID
-# (replacing any existing template there). A failed Packer build therefore never touches the
-# existing template, and a failed run leaves behind only the base template, which carries
-# the pact-intermediate mark so the next run replaces it instead of failing on it.
+# The build runs at a temporary VMID (see pact-common.sh); only when it succeeds is it moved
+# into the final VMID (replacing any existing template there). A failed Packer build
+# therefore never touches the existing template, and a failed run leaves behind only the
+# base template, which carries the pact-intermediate tag so the next run replaces it
+# instead of failing on it.
 packer_build() {
     local distro_id="$1"
     local vmid="$2"
@@ -1258,20 +1328,36 @@ packer_build() {
     local packerfile="$5"
     local ansiblefile="$6"
     local ansiblevarfile="$7"
-    local temp_vmid=$((PACT_TEMP_VMID_OFFSET + vmid))
+    local temp_vmid
+    temp_vmid="$(pact_temp_vmid "$vmid")"
 
     # The default template clones the base template by VMID (names aren't unique in
     # Proxmox). Packer rejects -var for an undeclared variable, so only pass it to
     # templates that declare it (custom Packer files may still clone by name).
     local -a extra_vars=()
-    if grep -Eq '^[[:space:]]*variable[[:space:]]+"clone_vm_id"' "$packerfile"; then
+    if packerfile_declares "$packerfile" clone_vm_id; then
         extra_vars+=(-var "clone_vm_id=$base_vmid")
     fi
+    # Ownership tags for the VM Packer creates, so an interrupted run's leftover can be
+    # recognised. A custom template without this variable is tagged after the build instead.
+    if packerfile_declares "$packerfile" vm_tags; then
+        extra_vars+=(-var "vm_tags=${PACT_TAG};${PACT_TAG_RUN_PREFIX}${PACT_RUN_ID}")
+    fi
 
-    local verify_tls_value=""
+    # Secrets go to Packer through PKR_VAR_* environment variables (set only inside the
+    # subshell below), never on the command line where `ps` could show them. Packer silently
+    # ignores PKR_VAR_* for variables a template does not declare, so for a custom template
+    # that declares different ones fall back to -var (visible in `ps`) with a warning.
+    local -a pk_env=()
+    if packerfile_declares "$packerfile" proxmox_api_token_id && packerfile_declares "$packerfile" proxmox_api_token_secret; then
+        pk_env+=("PKR_VAR_proxmox_api_token_id=$PACKER_TOKEN_ID" "PKR_VAR_proxmox_api_token_secret=$PACKER_TOKEN_SECRET")
+    else
+        echo "Warning: $packerfile does not declare proxmox_api_token_id/proxmox_api_token_secret; passing the token with -var (visible in the process list)." >&2
+        extra_vars+=(-var "proxmox_api_token_id=$PACKER_TOKEN_ID" -var "proxmox_api_token_secret=$PACKER_TOKEN_SECRET")
+    fi
     if [ "$PACKER_VERIFY_TLS" = true ]; then
-        if grep -Eq '^[[:space:]]*variable[[:space:]]+"proxmox_insecure_skip_tls_verify"' "$packerfile"; then
-            verify_tls_value=false
+        if packerfile_declares "$packerfile" proxmox_insecure_skip_tls_verify; then
+            pk_env+=("PKR_VAR_proxmox_insecure_skip_tls_verify=false")
         else
             echo "Warning: $packerfile does not declare proxmox_insecure_skip_tls_verify; --packer-verify-tls has no effect on it." >&2
         fi
@@ -1283,12 +1369,8 @@ packer_build() {
         return 1
     fi
 
-    # Secrets go to Packer through PKR_VAR_* environment variables (set only inside this
-    # subshell), never on the command line where `ps` could show them.
     if ! (
-        export PKR_VAR_proxmox_api_token_id="$PACKER_TOKEN_ID"
-        export PKR_VAR_proxmox_api_token_secret="$PACKER_TOKEN_SECRET"
-        [ -n "$verify_tls_value" ] && export PKR_VAR_proxmox_insecure_skip_tls_verify="$verify_tls_value"
+        for _kv in ${pk_env[@]+"${pk_env[@]}"}; do export "${_kv?}"; done
         packer build \
             -var "proxmox_target_node=$PROXMOX_TARGET_NODE" \
             -var "proxmox_api_url=https://${PROXMOX_HOST}:8006/api2/json" \
@@ -1415,13 +1497,15 @@ fi
 # toolchain or downloading any images, so a bad host/credentials/target fails in seconds.
 if [ "$PROXMOX_IS_REMOTE" = true ]; then
     echo "Checking connectivity to $PROXMOX_SSH_USER@$PROXMOX_HOST ..."
-    if ! pve_ssh 'command -v qm >/dev/null 2>&1'; then
+    if ! _pf_err="$(pve_ssh 'command -v qm >/dev/null 2>&1' 2>&1)"; then
+        [ -n "$_pf_err" ] && echo "$_pf_err" >&2
         echo "Error: cannot reach $PROXMOX_SSH_USER@$PROXMOX_HOST over SSH, or 'qm' is not available there." >&2
         echo "Check the hostname/credentials and that the target is a Proxmox host." >&2
+        pact_hostkey_hint "$_pf_err"
         exit 1
     fi
     echo "Connected to Proxmox ('qm' found)."
-    printf -v _q_storage '%q' "$PROXMOX_STORAGE"
+    _q_storage="$(pact_shquote "$PROXMOX_STORAGE")"
     if pve_ssh "command -v pvesm >/dev/null 2>&1 && ! pvesm status --storage $_q_storage >/dev/null 2>&1"; then
         echo "Warning: storage pool '$PROXMOX_STORAGE' was not found on the Proxmox host; the build may fail." >&2
     fi
@@ -1474,8 +1558,21 @@ fi
 # Base64-encode the Cloud-Init password/SSH keys once (empty strings encode to empty, so
 # this is safe to compute unconditionally). Handed to proxmox.sh via env vars rather than
 # CLI args so arbitrary content (spaces, newlines, quotes) survives the SSH command line
-# intact and isn't exposed as plaintext in `ps` output on the Proxmox host.
+# intact and isn't exposed in `ps` output on the Proxmox host.
 CI_USER_B64="" CI_PASSWORD_B64="" CI_SSHKEYS_B64=""
+# The Cloud-Init password is hashed here (SHA-512 crypt, password on stdin, never on a
+# command line) so only the hash is sent to the host and stored by Proxmox. A value that
+# already is a crypt hash is passed through unchanged.
+if [ "$CUSTOMIZE_CLOUDINIT" = true ] && [ -n "$CLOUDINIT_PASSWORD" ] && ! [[ "$CLOUDINIT_PASSWORD" =~ ^\$[156]\$ ]]; then
+    if ! command -v openssl >/dev/null 2>&1; then
+        echo "Error: openssl is required to hash the Cloud-Init password (install openssl, or use SSH keys instead)." >&2
+        exit 1
+    fi
+    if ! CLOUDINIT_PASSWORD="$(printf '%s' "$CLOUDINIT_PASSWORD" | openssl passwd -6 -stdin)" || [ -z "$CLOUDINIT_PASSWORD" ]; then
+        echo "Error: could not hash the Cloud-Init password." >&2
+        exit 1
+    fi
+fi
 if [ "$CUSTOMIZE_CLOUDINIT" = true ]; then
     CI_USER_B64="$(printf '%s' "$CLOUDINIT_USER" | base64 | tr -d '\n')"
     CI_PASSWORD_B64="$(printf '%s' "$CLOUDINIT_PASSWORD" | base64 | tr -d '\n')"
@@ -1527,6 +1624,13 @@ if [ "$PROXMOX_IS_REMOTE" = true ]; then
     fi
 else
     echo "Running proxmox.sh locally..."
+fi
+
+# Per-run directory on the host (or here) holding proxmox.sh + pact-common.sh, and the lock
+# that is held until the very end of the run.
+if ! setup_run; then
+    echo "Error: could not prepare the run on $([ "$PROXMOX_IS_REMOTE" = true ] && echo "$PROXMOX_HOST" || echo "this host")." >&2
+    exit 1
 fi
 
 run_proxmox_sh build "${PROXMOX_SCRIPT_ARGS[@]}"

@@ -81,7 +81,7 @@ ubuntu2610 fedora44 fedora45`.
   --proxmox-ssh-password="password" --customize-cloudinit \
   --cloudinit-user=ubuntu --cloudinit-ssh-keys="ssh-ed25519 AAAA... you@example.com"
 
-# Set a default password too (stored in PLAINTEXT in the VM's Proxmox config - SSH keys are safer)
+# Set a default password too (hashed before it is sent; the hash is stored in the VM's Proxmox config - SSH keys are safer)
 ./Scripts/build.sh --proxmox-host=pve.local --proxmox-ssh-user=root \
   --proxmox-ssh-password="password" --customize-cloudinit \
   --cloudinit-user=ubuntu --cloudinit-password="changeme"

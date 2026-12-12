@@ -52,6 +52,12 @@ variable "proxmox_insecure_skip_tls_verify" {
   description = "Skip TLS verification of the Proxmox API certificate. Defaults to true because Proxmox ships a self-signed certificate; set to false once the API has a trusted certificate (build.sh --packer-verify-tls)."
 }
 
+variable "vm_tags" {
+  type        = string
+  default     = "pact"
+  description = "Tags (semicolon-separated) put on the VM Packer creates. build.sh passes the PACT ownership tags so an interrupted run's leftovers can be recognised."
+}
+
 variable "proxmox_target_node" {
   type        = string
   sensitive   = true
@@ -137,6 +143,7 @@ source "proxmox-clone" "vm" {
   vm_name              = local.config.vm_name
   template_description = "An Image Customized by Packer. Distribution: ${var.distro}. Build Date: ${local.build_time}"
   clone_vm_id          = var.clone_vm_id
+  tags                 = var.vm_tags
   ssh_username         = "root"
   qemu_agent           = true
 

@@ -71,16 +71,21 @@ BUILD_DISTROS="all"
 #####################################################################################
 # LOAD CONFIG: .env.local  ->  PACT_* env vars  (CLI args applied afterwards)
 #####################################################################################
+# The answerfile is parsed as data (allowlisted KEY=value lines), never sourced, exactly as
+# build.sh does.
+# shellcheck source=Scripts/answerfile.sh
+. "$SCRIPT_DIR/answerfile.sh"
+SSH_KNOWN_HOSTS_PATH=""
 if [ -f "$REPO_ROOT/.env.local" ]; then
     echo "Loading defaults from $REPO_ROOT/.env.local ..."
-    # shellcheck disable=SC1091
-    source "$REPO_ROOT/.env.local"
+    load_answerfile "$REPO_ROOT/.env.local" || exit 1
 fi
 
 [ -n "${PACT_PROXMOX_HOST:-}" ]         && PROXMOX_HOST="${PACT_PROXMOX_HOST}"
 [ -n "${PACT_PROXMOX_SSH_USER:-}" ]     && PROXMOX_SSH_USER="${PACT_PROXMOX_SSH_USER}"
 [ -n "${PACT_PROXMOX_SSH_PASSWORD:-}" ] && PROXMOX_SSH_PASSWORD="${PACT_PROXMOX_SSH_PASSWORD}"
 [ -n "${PACT_SSH_PRIVATE_KEY_PATH:-}" ] && SSH_PRIVATE_KEY_PATH="${PACT_SSH_PRIVATE_KEY_PATH}"
+[ -n "${PACT_SSH_KNOWN_HOSTS_PATH:-}" ] && SSH_KNOWN_HOSTS_PATH="${PACT_SSH_KNOWN_HOSTS_PATH}"
 [ -n "${PACT_PROXMOX_STORAGE:-}" ]      && PROXMOX_STORAGE="${PACT_PROXMOX_STORAGE}"
 [ -n "${PACT_PROXMOX_TARGET_NODE:-}" ]  && PROXMOX_TARGET_NODE="${PACT_PROXMOX_TARGET_NODE}"
 [ -n "${PACT_PROXMOX_IS_REMOTE:-}" ]    && PROXMOX_IS_REMOTE="${PACT_PROXMOX_IS_REMOTE}"
@@ -106,6 +111,7 @@ Connection options (same meaning as build.sh):
   --proxmox-ssh-user=USER      SSH username for Proxmox (default: root)
   --proxmox-ssh-password=PASS  SSH password for Proxmox authentication
   --ssh-private-key-path=PATH  SSH private key (used instead of a password)
+  --ssh-known-hosts-path=PATH  known_hosts file for the host key (default: ~/.ssh/known_hosts)
   --proxmox-storage=POOL       Storage pool name (default: local-lvm)
   --proxmox-target-node=NODE   Target node, needed for --run-packer (default: pve)
   --local                      Run directly on the Proxmox host (no SSH)
@@ -129,6 +135,7 @@ for arg in "$@"; do
         --proxmox-ssh-user=*)        PROXMOX_SSH_USER="${arg#*=}" ;;
         --proxmox-ssh-password=*)    PROXMOX_SSH_PASSWORD="${arg#*=}" ;;
         --ssh-private-key-path=*)    SSH_PRIVATE_KEY_PATH="${arg#*=}" ;;
+        --ssh-known-hosts-path=*)    SSH_KNOWN_HOSTS_PATH="${arg#*=}" ;;
         --proxmox-storage=*)         PROXMOX_STORAGE="${arg#*=}" ;;
         --proxmox-target-node=*)     PROXMOX_TARGET_NODE="${arg#*=}" ;;
         --local)                     PROXMOX_IS_REMOTE=false ;;
@@ -150,6 +157,7 @@ done
 : "${PROXMOX_HOST:=pve.local}"
 : "${PROXMOX_TARGET_NODE:=pve}"
 : "${PROXMOX_STORAGE:=local-lvm}"
+SSH_KNOWN_HOSTS_PATH="${SSH_KNOWN_HOSTS_PATH/#\~/$HOME}"
 
 #####################################################################################
 ################### OUTPUT HELPERS & RESULT TRACKING
@@ -179,8 +187,8 @@ pve_exec() {
     local cmd="$1"
     local -a ssh_opts=(-o StrictHostKeyChecking=accept-new)
     # Same trust model as build.sh: trust-on-first-use against the user's known_hosts, or a
-    # specific file via PACT_SSH_KNOWN_HOSTS_PATH.
-    [ -n "${PACT_SSH_KNOWN_HOSTS_PATH:-}" ] && ssh_opts+=(-o "UserKnownHostsFile=$PACT_SSH_KNOWN_HOSTS_PATH")
+    # specific file (--ssh-known-hosts-path, PACT_SSH_KNOWN_HOSTS_PATH or SSH_KNOWN_HOSTS_PATH).
+    [ -n "$SSH_KNOWN_HOSTS_PATH" ] && ssh_opts+=(-o "UserKnownHostsFile=$SSH_KNOWN_HOSTS_PATH")
     if [ "$PROXMOX_IS_REMOTE" = true ]; then
         if [ -n "$SSH_PRIVATE_KEY_PATH" ]; then
             ssh -i "$SSH_PRIVATE_KEY_PATH" "${ssh_opts[@]}" \
@@ -427,6 +435,7 @@ build_variable_mode() {
     # Secrets go through PACT_* environment variables rather than CLI flags, so they never
     # appear in the process list or shell history.
     local -a build_env=("PACT_VMID_BASE=$TEST_VMID_BASE")
+    [ -n "$SSH_KNOWN_HOSTS_PATH" ] && build_env+=("PACT_SSH_KNOWN_HOSTS_PATH=$SSH_KNOWN_HOSTS_PATH")
     if [ -n "$SSH_PRIVATE_KEY_PATH" ]; then
         build_args+=("--ssh-private-key-path=$SSH_PRIVATE_KEY_PATH")
     else
@@ -453,6 +462,7 @@ build_answerfile_mode() {
         else
             echo "PROXMOX_SSH_PASSWORD=\"$PROXMOX_SSH_PASSWORD\""
         fi
+        [ -n "$SSH_KNOWN_HOSTS_PATH" ] && echo "SSH_KNOWN_HOSTS_PATH=\"$SSH_KNOWN_HOSTS_PATH\""
         echo "PROXMOX_STORAGE=\"$PROXMOX_STORAGE\""
         echo "PROXMOX_TARGET_NODE=\"$PROXMOX_TARGET_NODE\""
         echo "PROXMOX_IS_REMOTE=$PROXMOX_IS_REMOTE"
@@ -584,6 +594,9 @@ if pve_exec "command -v qm >/dev/null 2>&1"; then
     log_pass "Connected to Proxmox host and 'qm' is available"
 else
     log_fail "Could not reach Proxmox host or 'qm' is not available"
+    if [ "$PROXMOX_IS_REMOTE" = true ]; then
+        echo "  If ssh reported a changed host key, remove the old entry with: ssh-keygen -R $PROXMOX_HOST${SSH_KNOWN_HOSTS_PATH:+ -f $SSH_KNOWN_HOSTS_PATH}" >&2
+    fi
     echo "" ; echo "${C_RED}Aborting: cannot run tests without Proxmox access.${C_RESET}" >&2
     exit 1
 fi

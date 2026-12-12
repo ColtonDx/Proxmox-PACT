@@ -275,7 +275,7 @@ penguin_help_text() {
             echo "The default login name created on first boot. Leave it blank to keep the name the distro ships with - debian for Debian, ubuntu for Ubuntu, fedora for Fedora. Set it if you would rather every VM you clone have the same account name, for example your own username or an automation account your Ansible playbooks expect."
             ;;
         cloudinit_password)
-            echo "A default password for that account. Be aware: Proxmox stores this in the VM's config in plaintext, so anyone who can run 'qm config' on the host can read it. An SSH key is the safer choice and you can leave this blank entirely. A password is mainly useful if you need console access to a VM that has no network yet."
+            echo "A default password for that account. Be aware: PACT hashes it before sending it and Proxmox stores only that hash in the VM's config, but anyone who can run 'qm config' on the host can try to crack it. An SSH key is the safer choice and you can leave this blank entirely. A password is mainly useful if you need console access to a VM that has no network yet."
             ;;
         cloudinit_sshkey_menu)
             echo "Your SSH public key gets installed for the default user, so you can log in without a password - the recommended way to reach your VMs. Option 1 creates a brand new ed25519 key pair for you, which is the easiest start if you do not already have one. Option 2 reads a file, and is the one to use for multiple keys - point it at ~/.ssh/authorized_keys or a single ~/.ssh/id_ed25519.pub. Option 3 lets you paste one key directly. Option 4 skips the key entirely, leaving you to set it per-VM from the Proxmox UI."

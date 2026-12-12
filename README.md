@@ -105,41 +105,85 @@ template is built at a temporary VMID (`900000000 + the final VMID`, e.g. `90000
 for `802`), and every `qm` step is checked. If anything fails, only the temporary VM is
 removed and the existing template stays exactly as it was. When the build succeeds the
 old template is removed and the new one is full-cloned into the final VMID (Proxmox
-cannot renumber a VM), marked as a template, and the temporary VM is deleted. That last
-swap is the only moment without a template at the VMID; if the clone fails there, the
-finished replacement is kept at the temporary VMID and the error shows the `qm clone`
-command to finish by hand. A VMID that is free is built in place and removed again if
-any step fails, so a failed run never leaves a half-built VM behind.
+cannot renumber a VM), tagged, marked as a template, and the temporary VM is deleted.
+A VMID that is free is built in place and removed again if any step fails, so a failed
+run never leaves a half-built VM behind.
+
+Before anything is downloaded, PACT checks every selected VMID: temporary VMIDs must be
+free or reclaimable, and a template that is about to be replaced (including the Packer
+template at `base + 100`) must have no linked clones; if it has, the run stops and names
+them.
+
+The only moment without a template at a VMID is the swap itself. If it is interrupted
+after the old template was removed, the finished replacement stays at the temporary VMID
+and the next run completes the promotion instead of deleting it.
 
 With `--run-packer`, Packer builds at a temporary VMID too and is moved into `base + 100`
 only on success, so a failed Packer run leaves the existing customized template alone.
-The base template is an intermediate (its description contains `pact-intermediate`) and
-is removed after its Packer template is in place. If a run is interrupted, the leftover
-base is recognised by that mark and replaced automatically on the next run; it never
-blocks it. Temporary VMs from an interrupted run are cleaned up the same way, but only
-when they are recognisably PACT's: anything else found in the temporary range is left
-alone and reported. Keep `VMID_BASE` between 100 and 99999000 so the ranges never overlap.
+The base template is an intermediate (tagged `pact-intermediate`) and is removed once its
+Packer template is in place. A leftover base from an interrupted run is recognised by that
+tag and replaced automatically on the next run; it never blocks it.
+
+**Ownership and locking.** Every VM PACT creates carries the tags `pact` and
+`pact-run-<id>`; only VMs with the `pact` tag are ever cleaned up automatically (names are
+never used, so a custom Packer template can name its VMs anything), and never one that
+belongs to the running run. A VM in the temporary range without the tag is left alone and
+reported. One host-wide lock is held for the whole run, including the Packer phase, so a
+second run waits instead of interfering. The default Packer template receives the tags
+through the `vm_tags` variable; a custom template that does not declare it is tagged
+right after Packer finishes, before it is promoted.
+
+### Known limits
+
+- `VMID_BASE` must be between 100 and 99999000. The cap keeps every final VMID below
+  100000000 so the temporary range (`900000000` and up) can never overlap it and every
+  temporary VMID stays a valid Proxmox VMID (maximum 999999999).
+- Linked clones are found by the base volume name in VM/CT configs on any cluster node
+  (LVM-thin, ZFS, Ceph). Linked clones on plain file storage (qcow2 backing files) are
+  not named in the config and are not detected.
+- A custom Packer template that neither declares `vm_tags` nor gets tagged (for example if
+  the run is killed in the instant between Packer finishing and the tagging step) leaves a
+  VM PACT cannot prove is its own. The next run refuses to touch it and tells you which
+  VMID to remove by hand.
+- Remote interrupts: if the connection to the Proxmox host is lost or this script is
+  killed, the host side sees its input close and stops `proxmox.sh`, whose exit handler
+  removes the VM it was building. A signal is handled once the `qm` command running at that
+  moment returns (an import can take minutes), and the lock is released only after that
+  clean-up finishes (up to 10 minutes). A `kill -9` of `proxmox.sh` on the host itself, or a
+  host crash, is not covered; the leftovers are reclaimed by the next run.
+- The Packer build runs on the machine running `build.sh`; the lock is held on the Proxmox
+  host for the whole run, but Packer itself is not stopped by it.
 
 ## Security notes
 
 - **SSH host keys** are trusted on first use (`StrictHostKeyChecking=accept-new`): an
-  unknown host is added to `~/.ssh/known_hosts`, a changed key is refused. Point to a
-  dedicated file with `--ssh-known-hosts-path=PATH`, `PACT_SSH_KNOWN_HOSTS_PATH` or
-  `SSH_KNOWN_HOSTS_PATH` in an answerfile. Earlier versions disabled host key checking.
+  unknown host is added to `~/.ssh/known_hosts`, a changed key is refused (with a hint to
+  remove the old entry using `ssh-keygen -R`). Point to a dedicated file with
+  `--ssh-known-hosts-path=PATH`, `PACT_SSH_KNOWN_HOSTS_PATH` or `SSH_KNOWN_HOSTS_PATH` in an
+  answerfile. Earlier versions disabled host key checking.
 - **Secrets** are not passed on command lines: the SSH password goes to `sshpass -e`
   through the environment, and the Packer API token reaches Packer as `PKR_VAR_*`
-  variables. The flags `--proxmox-ssh-password=`, `--packer-token-secret=` and
-  `--cloudinit-password=` still work but print a warning, because values typed on the
-  command line end up in shell history. Prefer `PACT_PROXMOX_SSH_PASSWORD`,
-  `PACT_PACKER_TOKEN_SECRET`, `PACT_CLOUDINIT_PASSWORD` or an answerfile.
+  variables (a custom Packer template that does not declare the token variables gets them
+  through `-var` with a warning, since Packer would otherwise ignore them silently). The
+  flags `--proxmox-ssh-password=`, `--packer-token-secret=` and `--cloudinit-password=`
+  still work but print a warning, because values typed on the command line end up in shell
+  history. Prefer `PACT_PROXMOX_SSH_PASSWORD`, `PACT_PACKER_TOKEN_SECRET`,
+  `PACT_CLOUDINIT_PASSWORD` or an answerfile.
+- **Cloud-Init password**: `build.sh` hashes it (`openssl passwd -6`, password on stdin) and
+  only the hash is sent to the host and stored in the VM config; anyone who can read the
+  config can still try to crack it, so SSH keys remain the better choice. A value that is
+  already a crypt hash (`$6$...`) is used as given. `openssl` is required for this.
+- **Scripts on the host** are copied from your checkout (or the bootstrap download that
+  this `build.sh` itself came from), never fetched again from a moving branch.
 - **Packer TLS**: Proxmox ships a self-signed certificate, so Packer skips verification of
   the API certificate by default (`insecure_skip_tls_verify`). If your API has a trusted
   certificate, turn verification on with `--packer-verify-tls`, `PACT_PACKER_VERIFY_TLS=true`
   or `PACKER_VERIFY_TLS=true`; in a custom Packer template, declare the
   `proxmox_insecure_skip_tls_verify` variable (see `Packer/Templates/universal.pkr.hcl`).
-- **Input checks**: the host, SSH user, storage pool, target node, distro list, Cloud-Init
-  user and VMID base are validated against strict patterns before anything is sent to the
-  Proxmox host, and every remote command is built with each argument shell-quoted.
+- **Input checks**: the host, SSH user, storage pool, target node, distro list (spaces and
+  capitals are tidied first), Cloud-Init user and VMID base are validated against strict
+  patterns before anything is sent to the Proxmox host, and every remote command is built
+  with each argument shell-quoted.
 - `libguestfs-tools` (for `virt-customize`) is only installed on the Proxmox host when it
   is missing, and the build stops with the installer's error if that fails.
 
@@ -167,7 +211,7 @@ bake defaults into the templates themselves, pass `--customize-cloudinit` plus a
 | Flag | Answerfile var | Meaning |
 |------|----------------|---------|
 | `--cloudinit-user=USER` | `CLOUDINIT_USER` | Default Cloud-Init username |
-| `--cloudinit-password=PASS` | `CLOUDINIT_PASSWORD` | Default password — **stored in plaintext** in each VM's Proxmox config (`qm config`); prefer SSH keys |
+| `--cloudinit-password=PASS` | `CLOUDINIT_PASSWORD` | Default password — hashed by `build.sh`; the **hash** is stored in each VM's Proxmox config (`qm config`); prefer SSH keys |
 | `--cloudinit-ssh-keys=KEY` | `CLOUDINIT_SSH_KEYS` | A literal SSH public key to inject |
 | `--cloudinit-ssh-key-file=PATH` | `CLOUDINIT_SSH_KEY_FILE` | Path to a file of SSH public keys (one per line); mutually exclusive with the literal form |
 
