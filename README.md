@@ -116,7 +116,11 @@ them.
 
 The only moment without a template at a VMID is the swap itself. If it is interrupted
 after the old template was removed, the finished replacement stays at the temporary VMID
-and the next run completes the promotion instead of deleting it.
+and the next run completes the promotion instead of deleting it (a partial, unlocked
+PACT VM left at the final VMID by an interrupted clone is removed first). That template
+then counts as built for that run. If the final VMID is locked or is not PACT's, nothing
+is changed and the message gives the commands to finish by hand. The temporary copy is
+only ever treated as a stale extra when the final VMID holds a finished template.
 
 With `--run-packer`, Packer builds at a temporary VMID too and is moved into `base + 100`
 only on success, so a failed Packer run leaves the existing customized template alone.
@@ -125,9 +129,13 @@ Packer template is in place. A leftover base from an interrupted run is recognis
 tag and replaced automatically on the next run; it never blocks it.
 
 **Ownership and locking.** Every VM PACT creates carries the tags `pact` and
-`pact-run-<id>`; only VMs with the `pact` tag are ever cleaned up automatically (names are
-never used, so a custom Packer template can name its VMs anything), and never one that
-belongs to the running run. A VM in the temporary range without the tag is left alone and
+`pact-run-<id>` while it is being built. Once a template is finished it keeps only `pact`
+(plus any tags a custom Packer template set itself), so clones you make from it do not look
+like leftovers; a Packer intermediate base keeps its run tag and `pact-intermediate` until
+its run removes it. Automatic clean-up only considers VMs in the temporary VMID range and
+intermediate bases tagged `pact-intermediate`; it goes by the `pact` tag, never by name (a
+custom Packer template can name its VMs anything), and the intermediate is removed only by
+the run that built it. A VM in the temporary range without the tag is left alone and
 reported. One host-wide lock is held for the whole run, including the Packer phase, so a
 second run waits instead of interfering. The default Packer template receives the tags
 through the `vm_tags` variable; a custom template that does not declare it is tagged
@@ -145,12 +153,16 @@ right after Packer finishes, before it is promoted.
   the run is killed in the instant between Packer finishing and the tagging step) leaves a
   VM PACT cannot prove is its own. The next run refuses to touch it and tells you which
   VMID to remove by hand.
-- Remote interrupts: if the connection to the Proxmox host is lost or this script is
-  killed, the host side sees its input close and stops `proxmox.sh`, whose exit handler
-  removes the VM it was building. A signal is handled once the `qm` command running at that
-  moment returns (an import can take minutes), and the lock is released only after that
-  clean-up finishes (up to 10 minutes). A `kill -9` of `proxmox.sh` on the host itself, or a
-  host crash, is not covered; the leftovers are reclaimed by the next run.
+- Remote interrupts: on the host, `proxmox.sh` runs in its own process group and writes
+  its output to a log that is relayed to your terminal, so a lost connection cannot kill
+  it or its clean-up with a broken pipe. If the connection is lost or `build.sh` is killed,
+  the host side sees its input close and stops the whole process group (curl, virt-customize,
+  qm); `proxmox.sh`'s exit handler then removes the VM it was building. The lock is held
+  until that process has ended (without a time limit), and the run directory is not removed
+  while it is alive; `build.sh` itself waits at most 15 minutes (`PACT_RELEASE_WAIT`) for
+  this on exit. ssh sends keep-alives (`ServerAliveInterval=15`). A `kill -9` of
+  `proxmox.sh` on the host itself, or a host crash, is not covered; a locked partial VM
+  needs `qm unlock` and is otherwise reclaimed by the next run.
 - The Packer build runs on the machine running `build.sh`; the lock is held on the Proxmox
   host for the whole run, but Packer itself is not stopped by it.
 

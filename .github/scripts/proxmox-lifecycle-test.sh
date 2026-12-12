@@ -56,7 +56,7 @@ IFS=';' read -ra pats <<< "${STUB_FAIL:-}"
 for p in "${pats[@]}"; do
     if [ -n "$p" ] && [[ "$cmd" == *"$p"* ]]; then echo "stub: forced failure of '$p'" >&2; exit 1; fi
 done
-if [ -n "${STUB_DELAY_MATCH:-}" ] && [[ "$cmd" == *"$STUB_DELAY_MATCH"* ]]; then sleep "${STUB_DELAY:-2}"; fi
+if [ "${1:-}" != clone ] && [ -n "${STUB_DELAY_MATCH:-}" ] && [[ "$cmd" == *"$STUB_DELAY_MATCH"* ]]; then sleep "${STUB_DELAY:-2}"; fi
 sub="${1:-}"; shift
 case "$sub" in
     status) [ -d "$V/$1" ] && { echo "status: stopped"; exit 0; }; exit 2 ;;
@@ -84,6 +84,7 @@ case "$sub" in
         echo "name: $(cat "$V/$1/name")"
         [ -f "$V/$1/description" ] && echo "description: $(cat "$V/$1/description")"
         [ -f "$V/$1/tags" ] && echo "tags: $(cat "$V/$1/tags")"
+        [ -f "$V/$1/lock" ] && echo "lock: clone"
         [ -f "$V/$1/template" ] && echo "template: 1"
         exit 0 ;;
     clone)
@@ -94,6 +95,10 @@ case "$sub" in
         [ -f "$V/$src/description" ] && cp "$V/$src/description" "$V/$dst/description"
         [ -f "$V/$src/tags" ] && cp "$V/$src/tags" "$V/$dst/tags"
         echo "$src" > "$V/$dst/clonedfrom"
+        # A matching delay happens mid-clone: the half-made VM exists and is locked meanwhile.
+        if [ -n "${STUB_DELAY_MATCH:-}" ] && [[ "$cmd" == *"$STUB_DELAY_MATCH"* ]]; then
+            touch "$V/$dst/lock"; sleep "${STUB_DELAY:-2}"; rm -f "$V/$dst/lock"
+        fi
         full=no
         while [ $# -gt 0 ]; do
             case "$1" in
@@ -107,6 +112,7 @@ case "$sub" in
     template) [ -d "$V/$1" ] || exit 2; touch "$V/$1/template" ;;
     destroy)
         [ -d "$V/$1" ] || exit 2
+        [ -f "$V/$1/lock" ] && [[ "$*" != *--skiplock* ]] && { echo "VM $1 is locked (clone)" >&2; exit 1; }
         for c in "$S"/pve/nodes/*/qemu-server/*.conf; do
             [ -f "$c" ] && [ "$(basename "$c" .conf)" != "$1" ] && grep -q "base-$1-disk-" "$c" \
                 && { echo "volume has linked clones: $(basename "$c" .conf)" >&2; exit 1; }
@@ -167,6 +173,12 @@ done
 shift   # the user@host target
 cmd="$*"
 cd "${SANDBOX:?}" || exit 1
+# STUB_SSH_DEAD_OUT: the output channel of the proxmox.sh run is already torn down (a vanished
+# client): every write to it fails with a broken pipe.
+if [ -n "${STUB_SSH_DEAD_OUT:-}" ] && [[ "$cmd" == *"'pact-run'"* ]]; then
+    exec 1> >(exit 0) 2> >(exit 0)
+    sleep 0.3
+fi
 exec bash -c "$cmd"
 EOF
 
@@ -196,11 +208,18 @@ echo "packer $*" >> "$S/calls.log"
 env | grep '^PKR_VAR_' | sort >> "$S/packer-env.log"
 [ "$1" = init ] && exit 0
 [ -n "${STUB_DELAY_PACKER:-}" ] && sleep "$STUB_DELAY_PACKER"
-[[ "${STUB_FAIL:-}" == *"packer build"* ]] && exit 1
 vmid=""; tags=""
 for a in "$@"; do
     case "$a" in vmid=*) vmid="${a#vmid=}" ;; vm_tags=*) tags="${a#vm_tags=}" ;; esac
 done
+if [[ "${STUB_FAIL:-}" == *"packer build"* ]]; then
+    # STUB_PACKER_LEAVE: a failed build that leaves its (unfinished, tagged) VM behind.
+    if [ -n "${STUB_PACKER_LEAVE:-}" ]; then
+        mkdir -p "$S/vms/$vmid"; echo "PACT-Debian-12" > "$S/vms/$vmid/name"
+        [ -n "$tags" ] && echo "$tags" > "$S/vms/$vmid/tags"
+    fi
+    exit 1
+fi
 mkdir -p "$S/vms/$vmid"
 echo "${STUB_PACKER_NAME:-PACT-Debian-12}" > "$S/vms/$vmid/name"
 echo "packer-new" > "$S/vms/$vmid/description"
@@ -221,7 +240,7 @@ new_state() {
     export PACT_PVE_DIR="$STUB_STATE/pve"
     mkdir -p "$STUB_STATE/vms" "$SANDBOX" "$PACT_PVE_DIR/nodes/n1/qemu-server"
     : > "$STUB_STATE/calls.log"
-    unset STUB_FAIL STUB_DELAY_MATCH STUB_DELAY STUB_DELAY_PACKER STUB_PACKER_NAME STUB_SSH_FAIL
+    unset STUB_FAIL STUB_DELAY_MATCH STUB_DELAY STUB_DELAY_PACKER STUB_PACKER_NAME STUB_PACKER_LEAVE STUB_SSH_FAIL STUB_SSH_DEAD_OUT
 }
 # mkvm ID NAME [DESCRIPTION] [TAGS] [template|vm]   (default: an untagged template)
 mkvm() {
@@ -270,7 +289,7 @@ new_state
 check "fresh build succeeds" 0 "$rc"
 check "template created in place" "802" "$(vms)"
 check "named Template-Debian-12" "Template-Debian-12" "$(vmname 802)"
-check "tagged as PACT's, with the run id" "$RUNTAGS" "$(vmtags 802)"
+check "a finished template keeps only the pact tag (no run tag)" "pact" "$(vmtags 802)"
 contains "tags given at creation" "$(calls)" "qm create 802 --name Template-Debian-12 --ostype l26 --tags $RUNTAGS"
 lacks "no temporary VM created" "$(calls)" "qm create $TEMP"
 contains "cloud-init user applied" "$(calls)" "--ciuser demo"
@@ -298,7 +317,7 @@ check "it is a new VM cloned from the temporary one" "$TEMP" "$(cat "$STUB_STATE
 check "full clone, never linked" "yes no" "$([ -f "$STUB_STATE/vms/802/full" ] && echo yes || echo no) $([ -f "$STUB_STATE/vms/802/linked" ] && echo yes || echo no)"
 contains "clone is asked for explicitly with --full 1" "$(calls)" "qm clone $TEMP 802 --name Template-Debian-12 --full 1"
 check "final VMID is a template" "yes" "$([ -f "$STUB_STATE/vms/802/template" ] && echo yes || echo no)"
-check "final tags are this run's" "$RUNTAGS" "$(vmtags 802)"
+check "final tags: pact only" "pact" "$(vmtags 802)"
 check "old content gone" "" "$(vmdesc 802)"
 create_l="$(line_of "qm create $TEMP")"; tmpl_l="$(line_of "qm template $TEMP")"; dest_l="$(line_of "qm destroy 802")"; clone_l="$(line_of "qm clone $TEMP 802")"
 check "old destroyed only after the temporary template exists" "yes" "$([ -n "$create_l" ] && [ "$tmpl_l" -lt "$dest_l" ] && [ "$dest_l" -lt "$clone_l" ] && echo yes || echo no)"
@@ -342,16 +361,17 @@ export STUB_FAIL="qm clone"
 ( export "${CI_ENV[@]}"; RUNID=999 proxmox "${BASE_ARGS[@]}" --rebuild-templates ) # leaves only the temporary template
 unset STUB_FAIL
 check "setup: only the replacement exists" "$TEMP" "$(vms)"
+curls_before="$(grep -c curl "$STUB_STATE/calls.log")"
 ( export "${CI_ENV[@]}"; proxmox "${BASE_ARGS[@]}" --rebuild-templates ); rc=$?
-check "next run succeeds" "0 802" "$rc $(vms)"
+check "next run succeeds, the recovered template counts as built" "0 802" "$rc $(vms)"
 contains "it announced the resumed promotion" "$(cat "$WORK/out")" "completing the promotion"
-out_text="$(cat "$WORK/out")"
-check "the recovered template was promoted first, then the rebuild ran" "yes" "$([[ "${out_text%%completing the promotion*}" != "$out_text" && "${out_text%%Creating base*}" == *"completing the promotion"* ]] && echo yes || echo no)"
+check "nothing was downloaded or rebuilt" "$curls_before" "$(grep -c curl "$STUB_STATE/calls.log")"
 # Without --rebuild-templates the recovered template is kept and the run reports the conflict.
 new_state; mkvm "$TEMP" Template-Debian-12 "" "$OLDRUN;pact-intermediate"
 ( export "${CI_ENV[@]}"; proxmox "${BASE_ARGS[@]}" ); rc=$?
-check "recovered without --rebuild-templates: template restored, nothing deleted" "1 802" "$rc $(vms)"
-check "recovered template keeps its intermediate tag and name" "Template-Debian-12 pact;pact-run-111;pact-intermediate" "$(vmname 802) $(vmtags 802)"
+check "recovered without --rebuild-templates: the run succeeds, template restored, nothing rebuilt" "0 802" "$rc $(vms)"
+check "recovered template keeps its name, intermediate tag and original run tag" "Template-Debian-12 pact;pact-run-999;pact-intermediate" "$(vmname 802) $(vmtags 802)"
+lacks "no rebuild" "$(calls)" "qm create"
 # A stale temporary copy while the final template exists is just removed.
 new_state; mkvm 802 old-template OLD "$OLDRUN"; mkvm "$TEMP" Template-Debian-12 "" "$OLDRUN"
 ( export "${CI_ENV[@]}"; proxmox "${BASE_ARGS[@]}" --rebuild-templates ); rc=$?
@@ -360,6 +380,32 @@ check "stale temporary copy removed, rebuild done" "0 802" "$rc $(vms)"
 new_state; mkvm "$TEMP" half-built "" "$OLDRUN" vm
 ( export "${CI_ENV[@]}"; proxmox "${BASE_ARGS[@]}" ); rc=$?
 check "unfinished PACT temporary VM removed; template built" "0 802" "$rc $(vms)"
+
+echo "== recovery when the final VMID holds a partial VM (the clone was interrupted)"
+new_state; mkvm "$TEMP" Template-Debian-12 "" "$OLDRUN" template; mkvm 802 Template-Debian-12 "" "$OLDRUN" vm
+( export "${CI_ENV[@]}"; proxmox "${BASE_ARGS[@]}" --rebuild-templates ); rc=$?
+check "a partial unlocked PACT VM is replaced from the finished copy" "0 802" "$rc $(vms)"
+contains "  and says so" "$(cat "$WORK/out")" "partial leftover of an interrupted promotion"
+check "  the result is a finished template" "yes" "$([ -f "$STUB_STATE/vms/802/template" ] && echo yes || echo no)"
+new_state; mkvm "$TEMP" Template-Debian-12 "" "$OLDRUN" template; mkvm 802 Template-Debian-12 "" "$OLDRUN" vm; touch "$STUB_STATE/vms/802/lock"
+( export "${CI_ENV[@]}"; proxmox "${BASE_ARGS[@]}" --rebuild-templates ); rc=$?
+check "a locked partial VM is refused; the only good copy is never deleted" "1 802 $TEMP" "$rc $(vms)"
+contains "  with the manual recovery commands" "$(cat "$WORK/out")" "qm unlock 802"
+new_state; mkvm "$TEMP" Template-Debian-12 "" "$OLDRUN" template; mkvm 802 someone-elses "" "" vm
+( export "${CI_ENV[@]}"; proxmox "${BASE_ARGS[@]}" --rebuild-templates ); rc=$?
+check "a partial VM that is not PACT's is refused too" "1 802 $TEMP" "$rc $(vms)"
+# A real interruption: TERM during `qm clone --full` (the half-made VM is locked meanwhile).
+new_state; mkvm 802 old-template OLD
+export STUB_DELAY_MATCH="qm clone" STUB_DELAY=2
+( export "${CI_ENV[@]}"; cd "$WORK/cwd" && PACT_RUN_ID=111 PACT_WORK_BASE="$WORK" PACT_LOCK_FILE="$WORK/lock" \
+    exec bash "$ROOT/Scripts/proxmox.sh" "${BASE_ARGS[@]}" --rebuild-templates > "$WORK/out" 2>&1 ) &
+bgpid=$!; BGPIDS+=("$bgpid")
+wait_for_call "qm clone"
+kill -TERM "$bgpid"; wait "$bgpid"; rc=$?
+unset STUB_DELAY_MATCH STUB_DELAY
+check "terminated during the clone: the partial final VM is removed, the finished copy kept" "143 $TEMP" "$rc $(vms)"
+( export "${CI_ENV[@]}"; RUNID=222 proxmox "${BASE_ARGS[@]}" --rebuild-templates ); rc=$?
+check "the next run resumes from the kept copy" "0 802" "$rc $(vms)"
 
 echo "== rebuild with no existing VM builds in place"
 new_state
@@ -435,7 +481,7 @@ wait "$bgpid"; rc=$?
 unset STUB_DELAY_MATCH STUB_DELAY
 check "terminated (143)" 143 "$rc"
 check "its unfinished VM was destroyed" "" "$(vms)"
-contains "and says so" "$(cat "$WORK/out")" "Removing unfinished VMID 802"
+contains "and says so" "$(cat "$WORK/out")" "Removed unfinished VMID 802"
 
 echo "== two runs at once: the second waits, nothing is deleted across runs"
 new_state
@@ -452,7 +498,9 @@ unset STUB_DELAY_MATCH STUB_DELAY
 check "both succeed" "0 0" "$rc1 $rc2"
 contains "the second reported waiting" "$(cat "$WORK/out2")" "waiting for it to finish"
 check "the second run only started after the first had finished" "yes" "$([ "$(line_of "qm template 802")" -lt "$(line_of "qm create 902")" ] && echo yes || echo no)"
-check "both templates exist, each tagged with its own run" "802 902 pact;pact-run-111 pact;pact-run-222" "$(vms) $(vmtags 802) $(vmtags 902)"
+check "both templates exist" "802 902" "$(vms)"
+contains "each was created under its own run id" "$(calls)" "qm create 802 --name Template-Debian-12 --ostype l26 --tags pact;pact-run-111"
+contains "  (second run)" "$(calls)" "qm create 902 --name Template-Debian-12 --ostype l26 --tags pact;pact-run-222"
 lacks "no destroy happened" "$(calls)" "qm destroy"
 rm -f "$WORK/out"
 
@@ -474,17 +522,20 @@ check "existing Packer VMID is still refused without --rebuild-templates" "1 902
 new_state; mkvm 900000902 whatever "" "$OLDRUN" template
 ( export "${CI_ENV[@]}"; proxmox "${BASE_ARGS[@]}" --run-packer --rebuild-templates ); rc=$?
 check "finished Packer template at its temporary VMID is promoted to 902 up front" "0 802 902" "$rc $(vms)"
-check "  and keeps its name; tagged without the intermediate tag" "whatever $RUNTAGS" "$(vmname 902) $(vmtags 902)"
+check "  and keeps its name; tagged pact only, no intermediate or run tag" "whatever pact" "$(vmname 902) $(vmtags 902)"
 
 echo "== internal promote / discard modes (Packer phase)"
 new_state; mkvm 902 PACT-Debian-12 OLD; mkvm 900000902 PACT-Debian-12 packer-new
 proxmox --promote-from=900000902 --promote-to=902; rc=$?
 check "promote succeeds" "0 902" "$rc $(vms)"
 check "name preserved from the temporary template" "PACT-Debian-12" "$(vmname 902)"
-check "new content in place, tagged for this run" "packer-new $RUNTAGS" "$(vmdesc 902) $(vmtags 902)"
+check "new content in place, tagged pact only" "packer-new pact" "$(vmdesc 902) $(vmtags 902)"
 new_state; mkvm 902 PACT-Debian-12 OLD; mkvm 900000902 custom-name packer-new "pact;pact-run-111;pact-intermediate"
 proxmox --promote-from=900000902 --promote-to=902; rc=$?
-check "a Packer template carrying copied tags is retagged (no intermediate tag), any name" "0 custom-name $RUNTAGS" "$rc $(vmname 902) $(vmtags 902)"
+check "a Packer template carrying copied tags loses run/intermediate tags, any name" "0 custom-name pact" "$rc $(vmname 902) $(vmtags 902)"
+new_state; mkvm 902 PACT-Debian-12 OLD; mkvm 900000902 custom-name packer-new "mytag;owner-x"
+proxmox --promote-from=900000902 --promote-to=902; rc=$?
+check "a custom template's own tags survive tagging and promotion" "0 mytag;owner-x;pact" "$rc $(vmtags 902)"
 new_state; mkvm 902 PACT-Debian-12 OLD; mkvm 900000902 PACT-Debian-12 packer-new
 export STUB_FAIL="qm clone"
 proxmox --promote-from=900000902 --promote-to=902; rc=$?
@@ -493,15 +544,38 @@ check "failed promote keeps the finished template" "1 900000902" "$rc $(vms)"
 new_state; mkvm 902 PACT-Debian-12 OLD; mkvm 900000903 PACT-Debian-12 x
 proxmox --promote-from=900000903 --promote-to=902; rc=$?
 check "promote refuses a mismatched temporary VMID" "1 900000903 902" "$rc $(vms)"
+new_state; mkvm 900000902 any-name leftover "$OLDRUN" vm
+proxmox --discard-temp=902; rc=$?
+check "discard removes an unfinished PACT-tagged temporary VM" "0 " "$rc $(vms)"
+new_state; mkvm 900000902 any-name leftover "$RUNTAGS" vm
+proxmox --discard-temp=902; rc=$?
+check "discard also removes this run's own leftover (the lock excludes other runs)" "0 " "$rc $(vms)"
+new_state; mkvm 902 PACT-Debian-12 OLD; mkvm 900000902 any-name leftover "$OLDRUN" template
+proxmox --discard-temp=902; rc=$?
+check "discard removes a stale finished copy when the final template exists" "0 902" "$rc $(vms)"
 new_state; mkvm 900000902 any-name leftover "$OLDRUN" template
 proxmox --discard-temp=902; rc=$?
-check "discard removes a PACT-tagged temporary VM (even a finished one; it never promotes)" "0 " "$rc $(vms)"
+check "discard never deletes the only finished copy" "1 900000902" "$rc $(vms)"
 new_state; mkvm 900000902 PACT-Debian-12 x
 proxmox --discard-temp=902; rc=$?
 check "discard refuses an untagged VM" "1 900000902" "$rc $(vms)"
 new_state
 proxmox --discard-temp=902; rc=$?
 check "discard is a no-op when nothing is there" "0" "$rc"
+
+echo "== --destroy-intermediate only removes this run's intermediate"
+new_state; mkvm 802 Template-Debian-12 "" "$RUNTAGS;pact-intermediate"
+proxmox --destroy-intermediate=802; rc=$?
+check "this run's intermediate is removed" "0 " "$rc $(vms)"
+new_state; mkvm 802 Template-Debian-12 "" "$OLDRUN;pact-intermediate"
+proxmox --destroy-intermediate=802; rc=$?
+check "another run's intermediate is not" "1 802" "$rc $(vms)"
+new_state; mkvm 802 Template-Debian-12 "" "$RUNTAGS"
+proxmox --destroy-intermediate=802; rc=$?
+check "a PACT template that is not an intermediate is not" "1 802" "$rc $(vms)"
+new_state; mkvm 802 Template-Debian-12 "" "pact-intermediate"
+proxmox --destroy-intermediate=802; rc=$?
+check "a VM without the pact tag is not" "1 802" "$rc $(vms)"
 
 echo "== virt-customize: installed only when missing"
 new_state
@@ -597,6 +671,8 @@ contains "arguments reached proxmox.sh intact" "$(calls)" "qm create 802"
 sshlog="$(cat "$STUB_STATE/ssh.log")"
 contains "accept-new host key policy" "$sshlog" "StrictHostKeyChecking=accept-new"
 lacks "StrictHostKeyChecking=no is gone" "$sshlog" "StrictHostKeyChecking=no"
+contains "keepalive interval set" "$sshlog" "ServerAliveInterval=15"
+contains "keepalive count set" "$sshlog" "ServerAliveCountMax=4"
 contains "custom known_hosts used" "$sshlog" "UserKnownHostsFile=$kh"
 lacks "cloud-init password not on any ssh/scp argv" "$sshlog" "hunter2"
 lacks "cloud-init ssh key not on any ssh/scp argv" "$sshlog" "AAAA"
@@ -632,19 +708,38 @@ lacks "no -p password flag" "$sshlog" $'sshpass\n-p'
 check "known_hosts defaults to the user's (no UserKnownHostsFile override)" "no" "$([[ "$sshlog" == *UserKnownHostsFile* ]] && echo yes || echo no)"
 
 echo "== a remote build whose client is killed cleans up on the host"
-new_state; export STUB_DELAY_MATCH="--scsi0" STUB_DELAY=3
+new_state; export STUB_DELAY_MATCH="--scsi0" STUB_DELAY=8
 ( cd "$WORK/cwd" && PACT_LOCK_FILE="$WORK/lock" exec bash "$ROOT/Scripts/build.sh" --no-tui --answerfile-path=/dev/null \
     --proxmox-host=pve.example --ssh-private-key-path="$key" --build-distros=debian12 --skip-checksum-verify > "$WORK/out" 2>&1 < /dev/null ) &
 bgpid=$!; BGPIDS+=("$bgpid")
 wait_for_call "--scsi0"
 check "the VM existed while the remote build was running" "802" "$(vms)"
+SECONDS=0
 kill -TERM "$bgpid"
 wait "$bgpid"; rc=$?
+took=$SECONDS
 unset STUB_DELAY_MATCH STUB_DELAY
 check "client terminated" 143 "$rc"
-for _ in $(seq 1 100); do [ -z "$(vms)" ] && break; sleep 0.1; done
-check "the host side removed the unfinished VM" "" "$(vms)"
+check "the host stopped the whole process group at once (the stubbed qm step takes 8s; clean-up took under 6s)" "yes" "$([ "$took" -lt 6 ] && echo yes || echo "no (${took}s)")"
+for _ in $(seq 1 40); do [ -z "$(vms)" ] && break; sleep 0.1; done
+check "the host side removed the unfinished VM promptly (the whole process group was stopped, not just waited for)" "" "$(vms)"
 check "run directory removed on the host" "0" "$(find "$SANDBOX" -maxdepth 1 -name 'pact_build_*' | wc -l | tr -d ' ')"
+rm -f "$WORK/out"
+
+echo "== a vanished client: the output channel is gone, cleanup still happens"
+new_state
+STUB_SSH_DEAD_OUT=1 build --proxmox-host=pve.example --ssh-private-key-path="$key" --build-distros=debian12 --skip-checksum-verify; rc=$?
+check "a build with a dead output channel still completes on the host" "802" "$(vms)"
+new_state; export STUB_DELAY_MATCH="--scsi0" STUB_DELAY=8 STUB_SSH_DEAD_OUT=1
+( cd "$WORK/cwd" && PACT_LOCK_FILE="$WORK/lock" exec bash "$ROOT/Scripts/build.sh" --no-tui --answerfile-path=/dev/null \
+    --proxmox-host=pve.example --ssh-private-key-path="$key" --build-distros=debian12 --skip-checksum-verify > "$WORK/out" 2>&1 < /dev/null ) &
+bgpid=$!; BGPIDS+=("$bgpid")
+wait_for_call "--scsi0"
+kill -TERM "$bgpid"; wait "$bgpid"
+unset STUB_DELAY_MATCH STUB_DELAY STUB_SSH_DEAD_OUT
+for _ in $(seq 1 40); do [ -z "$(vms)" ] && break; sleep 0.1; done
+check "the unfinished VM is removed even though nothing could be written to the client" "" "$(vms)"
+check "no run directory is left" "0" "$(find "$SANDBOX" -maxdepth 1 -name 'pact_build_*' | wc -l | tr -d ' ')"
 rm -f "$WORK/out"
 
 echo "== Packer phase (local mode)"
@@ -668,7 +763,8 @@ lacks "TLS verification default: variable left at the template default" "$(cat "
 old_l="$(line_of 'packer build')"; dest_l="$(line_of 'qm destroy 902')"
 check "old Packer template destroyed only after Packer succeeded" "yes" "$([ "$old_l" -lt "$dest_l" ] && echo yes || echo no)"
 runid_build="$(grep -o 'pact-run-[0-9]*' "$STUB_STATE/calls.log" | head -1)"
-check "one run id across the build and Packer phases" "pact;$runid_build" "$(vmtags 902)"
+check "one run id across the build and Packer phases" "yes" "$([[ "$(calls)" == *"vm_tags=pact;$runid_build"* ]] && echo yes || echo no)"
+check "the finished Packer template carries no run tag" "pact" "$(vmtags 902)"
 
 new_state; mkvm 902 PACT-Debian-12 OLD
 export STUB_FAIL="packer build"
@@ -691,6 +787,25 @@ new_state
 pk --packer-verify-tls; rc=$?
 check "verify-tls run succeeds" 0 "$rc"
 contains "TLS verification requested through PKR_VAR" "$(cat "$STUB_STATE/packer-env.log")" "PKR_VAR_proxmox_insecure_skip_tls_verify=false"
+
+new_state; mkvm 802 Template-Debian-12 old-base; mkvm 902 PACT-Debian-12 OLD
+export STUB_FAIL="packer build" STUB_PACKER_LEAVE=1
+pk --rebuild-templates; rc=$?
+unset STUB_FAIL STUB_PACKER_LEAVE
+check "a failed Packer build that leaves its VM behind: the leftover (this run's own tag) is removed in-run" "1 802 902" "$rc $(vms)"
+check "old Packer template untouched" "OLD" "$(vmdesc 902)"
+
+echo "== Cloud-Init password: already hashed values pass through (Proxmox's own pattern)"
+new_state
+# shellcheck disable=SC2016  # literal hashes
+PACT_CLOUDINIT_PASSWORD='$6$abc$defghi' build --local --build-distros=debian12 --skip-checksum-verify --customize-cloudinit --cloudinit-user=demo; rc=$?
+check "an already hashed password is not hashed again" "0 no" "$rc $([[ "$(calls)" == *openssl* ]] && echo yes || echo no)"
+# shellcheck disable=SC2016  # literal hash
+contains "  and reaches qm unchanged" "$(calls)" '--cipassword $6$abc$defghi'
+new_state
+# shellcheck disable=SC2016
+PACT_CLOUDINIT_PASSWORD='$6$onlyone' build --local --build-distros=debian12 --skip-checksum-verify --customize-cloudinit --cloudinit-user=demo; rc=$?
+check "a value that is not a complete crypt hash is hashed" "0 yes" "$rc $([[ "$(calls)" == *openssl* ]] && echo yes || echo no)"
 
 echo "== custom Packer template: any vm_name, no tag variable, no token variables"
 cat > "$WORK/custom.pkr.hcl" <<'EOF'
@@ -737,7 +852,8 @@ PACT_PACKER_TOKEN_SECRET='tok secret' build --proxmox-host=pve.example --ssh-pri
 check "remote Packer build succeeds" "0 902" "$rc $(vms)"
 check "new Packer template in place" "packer-new" "$(vmdesc 902)"
 runid_remote="$(grep -o 'pact-run-[0-9]*' "$STUB_STATE/calls.log" | head -1)"
-check "the same run id tags the Packer template" "pact;$runid_remote" "$(vmtags 902)"
+check "the same run id is used for the build and Packer phases" "yes" "$([[ "$(calls)" == *"vm_tags=pact;$runid_remote"* ]] && echo yes || echo no)"
+check "finished Packer template carries no run tag" "pact" "$(vmtags 902)"
 check "the remote run directory is gone" "0" "$(find "$SANDBOX" -maxdepth 1 -name 'pact_build_*' | wc -l | tr -d ' ')"
 lacks "the token never reached the host" "$(cat "$STUB_STATE/ssh.log")" "tok secret"
 

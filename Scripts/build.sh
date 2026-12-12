@@ -1098,7 +1098,7 @@ dir=$1; wait_s=$2
 . "$dir/pact-common.sh" || exit 1
 lockfile=$(pact_lock_file) || { echo "Error: no writable directory for the run lock" >&2; exit 1; }
 exec 9>>"$lockfile" || exit 1
-trap 'i=0; while [ "$i" -lt 600 ]; do a=0; for f in "$dir"/run.*.pid; do [ -e "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && a=1; done; [ "$a" = 0 ] && break; i=$((i+1)); sleep 1; done; rm -rf "$dir"' EXIT
+trap 'while :; do a=0; for f in "$dir"/run.*.pid; do [ -e "$f" ] || continue; p=$(cat "$f" 2>/dev/null); if [ -z "$p" ] || kill -0 "$p" 2>/dev/null; then a=1; fi; done; [ "$a" = 0 ] && break; sleep 1; done; rm -rf "$dir"' EXIT
 if ! flock -n 9; then
     echo "Another PACT run holds the lock on this host; waiting for it to finish..." >&2
     flock -w "$wait_s" 9 || { echo "Error: timed out waiting for the other PACT run (lock: $lockfile)" >&2; exit 3; }
@@ -1120,13 +1120,27 @@ IFS= read -r PACT_CI_SSHKEYS_B64
 export PACT_CI_USER_B64 PACT_CI_PASSWORD_B64 PACT_CI_SSHKEYS_B64
 exec 3<&0
 pidf="$dir/run.$$.pid"
-"$dir/proxmox.sh" "$@" </dev/null &
-pid=$!
-echo "$pid" > "$pidf"
-( cat <&3 >/dev/null 2>&1; [ -e "$pidf" ] && kill -TERM "$(cat "$pidf")" 2>/dev/null ) >/dev/null 2>&1 &
-wait "$pid"
+log="$dir/run.$$.log"
+: > "$pidf"
+: > "$log"
+# proxmox.sh runs in its own session and process group, writing to a log on the host rather
+# than to this ssh channel, so a vanished client cannot kill it (or its exit handler) with a
+# broken pipe. The pid file holds the group id.
+setsid -w bash -c 'echo $$ > "$0"; exec "$@"' "$pidf" "$dir/proxmox.sh" "$@" </dev/null >"$log" 2>&1 &
+spid=$!
+# Relay the log to the client for as long as proxmox.sh runs; if the channel is gone this
+# simply stops.
+tail -n +1 -f -s 0.2 --pid="$spid" "$log" 2>/dev/null &
+tpid=$!
+# When the client goes away, stdin reaches end-of-file: stop the whole group (curl,
+# virt-customize, qm ...); proxmox.sh's exit handler then removes the VM it was building.
+( cat <&3 >/dev/null 2>&1
+  for _ in $(seq 1 50); do [ -s "$pidf" ] && break; sleep 0.1; done
+  [ -s "$pidf" ] && kill -TERM -- "-$(cat "$pidf")" 2>/dev/null ) >/dev/null 2>&1 &
+wait "$spid"
 rc=$?
-rm -f "$pidf"
+wait "$tpid" 2>/dev/null
+rm -f "$pidf" "$log"
 exit "$rc"
 EOS
 
@@ -1177,7 +1191,14 @@ release_run() {
     if [ -n "$LOCK_PID" ]; then
         # The lock session ends on end-of-file, waits for any proxmox.sh still cleaning up,
         # removes the run directory and exits.
-        wait "$LOCK_PID" 2>/dev/null
+        # Bounded: it also waits for a still-running proxmox.sh on the host, which can take a
+        # while; past the limit the session is left to finish on its own.
+        local _i
+        for ((_i = 0; _i < ${PACT_RELEASE_WAIT:-900}; _i++)); do
+            kill -0 "$LOCK_PID" 2>/dev/null || break
+            sleep 1
+        done
+        kill -0 "$LOCK_PID" 2>/dev/null || wait "$LOCK_PID" 2>/dev/null
         LOCK_PID=""
     fi
     [ -n "$LOCK_OUT_FD" ] && { exec {LOCK_OUT_FD}<&-; LOCK_OUT_FD=""; }
@@ -1297,15 +1318,13 @@ start_packer() {
     done
 }
 
-# Remove the intermediate base template once its Packer template is in place.
+# Remove the intermediate base template once its Packer template is in place. The removal
+# is done by proxmox.sh, which only removes a VM tagged pact-intermediate by this very run.
 destroy_intermediate() {
     local vmid="$1"
     echo "  Destroying intermediate VMID $vmid..."
-    if [ "$PROXMOX_IS_REMOTE" = true ]; then
-        pve_run qm destroy "$vmid" 2>/dev/null || true
-    else
-        qm destroy "$vmid" 2>/dev/null || true
-    fi
+    run_proxmox_sh aux "--destroy-intermediate=$vmid" \
+        || echo "Warning: intermediate VMID $vmid was not removed; the next run replaces it automatically." >&2
 }
 
 # True when the Packer template file $1 declares variable $2.
@@ -1562,8 +1581,8 @@ fi
 CI_USER_B64="" CI_PASSWORD_B64="" CI_SSHKEYS_B64=""
 # The Cloud-Init password is hashed here (SHA-512 crypt, password on stdin, never on a
 # command line) so only the hash is sent to the host and stored by Proxmox. A value that
-# already is a crypt hash is passed through unchanged.
-if [ "$CUSTOMIZE_CLOUDINIT" = true ] && [ -n "$CLOUDINIT_PASSWORD" ] && ! [[ "$CLOUDINIT_PASSWORD" =~ ^\$[156]\$ ]]; then
+# already is a crypt hash (Proxmox's own pattern) is passed through unchanged.
+if [ "$CUSTOMIZE_CLOUDINIT" = true ] && [ -n "$CLOUDINIT_PASSWORD" ] && ! [[ "$CLOUDINIT_PASSWORD" =~ $PACT_RE_CRYPT_HASH ]]; then
     if ! command -v openssl >/dev/null 2>&1; then
         echo "Error: openssl is required to hash the Cloud-Init password (install openssl, or use SSH keys instead)." >&2
         exit 1

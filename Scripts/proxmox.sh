@@ -197,6 +197,7 @@ PROMOTE_FROM=""
 PROMOTE_TO=""
 PROMOTE_NAME=""
 DISCARD_TEMP=""
+DESTROY_INTERMEDIATE=""
 VERIFY_CHECKSUMS=true
 CUSTOMIZE_CLOUDINIT=false
 CLOUDINIT_USER=""
@@ -233,6 +234,7 @@ for arg in "$@"; do
         --promote-to=*) PROMOTE_TO="${arg#*=}" ;;
         --promote-name=*) PROMOTE_NAME="${arg#*=}" ;;
         --discard-temp=*) DISCARD_TEMP="${arg#*=}" ;;
+        --destroy-intermediate=*) DESTROY_INTERMEDIATE="${arg#*=}" ;;
         --help) print_usage; exit 0 ;;
         *) echo "Unknown option: $arg"; print_usage; exit 1 ;;
     esac
@@ -252,7 +254,7 @@ if [ -n "$CLOUDINIT_USER" ] && ! [[ "$CLOUDINIT_USER" =~ $PACT_RE_USER ]]; then
     echo "Error: invalid Cloud-Init user name '$CLOUDINIT_USER'." >&2
     exit 1
 fi
-for _v in "$PROMOTE_FROM" "$PROMOTE_TO" "$DISCARD_TEMP"; do
+for _v in "$PROMOTE_FROM" "$PROMOTE_TO" "$DISCARD_TEMP" "$DESTROY_INTERMEDIATE"; do
     if [ -n "$_v" ] && ! [[ "$_v" =~ ^[1-9][0-9]{2,8}$ ]]; then
         echo "Error: invalid VMID '$_v'." >&2
         exit 1
@@ -279,7 +281,7 @@ if [ -n "$CLOUDINIT_SSH_KEY_FILE" ]; then
 fi
 
 if [ "$CUSTOMIZE_CLOUDINIT" = true ] && [ -n "$CLOUDINIT_PASSWORD" ]; then
-    if [[ "$CLOUDINIT_PASSWORD" == \$[156]\$* ]]; then
+    if [[ "$CLOUDINIT_PASSWORD" =~ $PACT_RE_CRYPT_HASH ]]; then
         echo "Warning: the Cloud-Init default password hash is stored in each VM's Proxmox config (qm config <vmid>). Prefer SSH keys where possible." >&2
     else
         echo "Warning: the Cloud-Init default password is given in plain text here; Proxmox stores a hash of it in each VM's config (qm config <vmid>). Prefer SSH keys, or let build.sh hash it first." >&2
@@ -429,6 +431,42 @@ vm_is_template() {
     qm config "$1" 2>/dev/null | grep -q '^template: 1'
 }
 
+# A VM with a "lock:" line is mid-operation (or was killed mid-operation).
+vm_has_lock() {
+    qm config "$1" 2>/dev/null | grep -q '^lock:'
+}
+
+# A finished template: converted to a template and not locked.
+vm_is_finished() {
+    vm_is_template "$1" && ! vm_has_lock "$1"
+}
+
+# Tags to put on a VM that is being finished: whatever tags VM $1 already has (a custom Packer
+# template's own tags survive), without run tags unless it is a Packer intermediate (an
+# intermediate keeps its run tag until the run that built it removes it), plus "pact" (and
+# "pact-intermediate" when $2 is true), joined with ";". A finished template that users
+# clone from therefore does not look like the leftover of a run.
+final_tags() {
+    local src="$1" inter="${2:-false}" keep_run=false
+    [ "$inter" = true ] && keep_run=true
+    {
+        vm_tags "$src" | while IFS= read -r t; do
+            case "$t" in
+                "${PACT_TAG_RUN_PREFIX}"*) [ "$keep_run" = true ] && echo "$t" ;;
+                "$PACT_TAG_INTERMEDIATE") ;;
+                *) echo "$t" ;;
+            esac
+        done
+        echo "$PACT_TAG"
+        [ "$inter" = true ] && echo "$PACT_TAG_INTERMEDIATE"
+    } | awk 'NF && !seen[$0]++' | paste -sd';'
+}
+
+# Existing tags of VM $1 plus "pact" and this run's tag (used on a temporary VM).
+temp_tags() {
+    { vm_tags "$1"; echo "$PACT_TAG"; echo "${PACT_TAG_RUN_PREFIX}${PACT_RUN_ID}"; } | awk 'NF && !seen[$0]++' | paste -sd';'
+}
+
 # VM/CT ids (space separated) whose config references a disk of base template $1 as a
 # linked-clone parent. Looks at every node through the cluster file system; disks of
 # linked clones on LVM-thin, ZFS and Ceph name their base volume (base-<vmid>-disk-N).
@@ -467,8 +505,14 @@ discard_pending() {
     PENDING_VMID=""
     [ -n "$vmid" ] || return 0
     if check_vmid_exists "$vmid"; then
-        echo "Removing unfinished VMID $vmid ..." >&2
-        qm destroy "$vmid" >&2 || echo "Warning: could not remove unfinished VMID $vmid; remove it with: qm destroy $vmid" >&2
+        # Destroy first and log afterwards: if the output channel is gone, writing could kill
+        # this handler before the VM is removed. The VM is ours alone (just created), so a
+        # leftover lock and half-imported disks go with it.
+        if qm destroy "$vmid" --skiplock 1 --purge 1 --destroy-unreferenced-disks 1 >/dev/null 2>&1; then
+            echo "Removed unfinished VMID $vmid" >&2
+        else
+            echo "Warning: could not remove unfinished VMID $vmid; remove it with: qm unlock $vmid; qm destroy $vmid" >&2
+        fi
     fi
 }
 
@@ -498,8 +542,7 @@ promote_template() {
             return 1
         fi
     fi
-    tags="$(run_tags)"
-    [ "$intermediate" = true ] && tags="${tags};${PACT_TAG_INTERMEDIATE}"
+    tags="$(final_tags "$temp" "$intermediate")"
 
     if check_vmid_exists "$final"; then
         check_no_linked_clones "$final" || return 1
@@ -529,19 +572,26 @@ promote_template() {
     echo "Template $name is now at VMID $final"
 }
 
+# VMIDs whose interrupted promotion this run completed; the run treats them as done.
+RESUMED_VMIDS=" "
+
 # Make the temporary VMID for final VMID $1 usable. $2 = "base" or "packer" (what the
 # template at $1 is); $3 = "resume" to finish an interrupted promotion, "discard" to
-# only remove leftovers.
+# only remove leftovers (this run's own leftovers included: the lock excludes other runs).
 #   - free: nothing to do
-#   - not tagged "pact", or tagged with this run's id: refused, never touched
-#   - a finished template while the final VMID is missing: this is the only copy of a
-#     replacement whose promotion was interrupted, so (with "resume") finish the promotion
-#   - anything else owned by PACT (an unfinished build of an earlier run, or a stale copy
-#     while the final template still exists): removed
-# The caller holds the host lock, so a PACT VM of another run cannot be live.
+#   - not tagged "pact", or (when resuming) tagged with this run's id: refused, never touched
+#   - an unfinished build: removed
+#   - a finished template is the only copy of a replacement whose promotion was interrupted
+#     unless the final VMID holds a finished template (then it is a stale extra copy):
+#       final missing                       -> resume the promotion ("discard": refuse)
+#       final is a partial PACT VM, no lock -> remove the partial, resume ("discard": refuse)
+#       anything else (locked, foreign)     -> refuse, printing the manual recovery commands
+# The caller holds the host lock, so a PACT VM of another run cannot be live. Only
+# temporary-range VMIDs are ever touched here.
 reclaim_temp_slot() {
     local final="$1" kind="$2" mode="$3" temp rid intermediate=false
     temp="$(pact_temp_vmid "$final")"
+    [ "$temp" -ge "$PACT_TEMP_VMID_OFFSET" ] || return 1
     check_vmid_exists "$temp" || return 0
     if ! is_pact_vm "$temp"; then
         echo "Error: temporary VMID $temp is in use by a VM that PACT did not create (no '$PACT_TAG' tag); refusing to touch it." >&2
@@ -549,18 +599,38 @@ reclaim_temp_slot() {
         return 1
     fi
     rid="$(vm_run_id "$temp")"
-    if [ -n "$rid" ] && [ "$rid" = "$PACT_RUN_ID" ]; then
+    if [ "$mode" = resume ] && [ -n "$rid" ] && [ "$rid" = "$PACT_RUN_ID" ]; then
         echo "Error: temporary VMID $temp belongs to this run; refusing to reclaim it." >&2
         return 1
     fi
-    if [ "$mode" = resume ] && vm_is_template "$temp" && ! check_vmid_exists "$final"; then
-        [ "$kind" = base ] && vm_has_tag "$temp" "$PACT_TAG_INTERMEDIATE" && intermediate=true
-        echo "VMID $final is missing but a finished replacement exists at $temp (interrupted run); completing the promotion."
-        promote_template "$temp" "$final" "" "$intermediate"
-        return $?
+    if vm_is_template "$temp"; then
+        local recover="qm destroy $final --skiplock 1; qm clone $temp $final --name <name> --full 1 && qm template $final && qm destroy $temp"
+        if check_vmid_exists "$final" && vm_is_finished "$final"; then
+            echo "Removing stale copy at temporary VMID $temp (VMID $final holds a finished template)."
+        elif ! check_vmid_exists "$final" || { is_pact_vm "$final" && ! vm_has_lock "$final" && ! vm_is_template "$final"; }; then
+            if [ "$mode" != resume ]; then
+                echo "Error: temporary VMID $temp is the only finished copy of the template for VMID $final; not discarding it." >&2
+                return 1
+            fi
+            if check_vmid_exists "$final"; then
+                echo "VMID $final is a partial leftover of an interrupted promotion; removing it."
+                qm destroy "$final" || { echo "Error: could not remove partial VMID $final. The finished copy is intact at $temp. By hand: $recover" >&2; return 1; }
+            fi
+            [ "$kind" = base ] && vm_has_tag "$temp" "$PACT_TAG_INTERMEDIATE" && intermediate=true
+            echo "VMID $final is missing but a finished replacement exists at $temp (interrupted run); completing the promotion."
+            promote_template "$temp" "$final" "" "$intermediate" || return 1
+            RESUMED_VMIDS="${RESUMED_VMIDS}${final} "
+            return 0
+        else
+            echo "Error: VMID $final is locked or not a PACT leftover, and $temp holds the only finished copy of its replacement." >&2
+            echo "       Nothing was changed. To finish by hand: $recover" >&2
+            echo "       (if $final is locked by an interrupted clone: qm unlock $final first)" >&2
+            return 1
+        fi
+    else
+        echo "Removing leftover temporary VMID $temp from an earlier run."
     fi
-    echo "Removing leftover temporary VMID $temp from an earlier run."
-    qm destroy "$temp" && return 0
+    qm destroy "$temp" --skiplock 1 && return 0
     echo "Error: could not remove leftover temporary VMID $temp." >&2
     return 1
 }
@@ -568,7 +638,7 @@ reclaim_temp_slot() {
 # Create the VM at $1 and turn it into a finished template. Every qm step is checked; the
 # caller destroys the VM via discard_pending when this returns non-zero.
 build_vm() {
-    local vmid="$1" name="$2" image="$3" storage="$4" tags
+    local vmid="$1" name="$2" image="$3" storage="$4" in_place="${5:-false}" tags
     tags="$(run_tags)"
     [ "$RUN_PACKER" = true ] && tags="${tags};${PACT_TAG_INTERMEDIATE}"
 
@@ -616,6 +686,12 @@ build_vm() {
 
     qm disk resize "$vmid" scsi0 8G \
         || { echo "Error: failed to resize the disk of VMID $vmid" >&2; return 1; }
+    # Built in place at its final VMID: from here on it is a finished template, so it keeps
+    # no run tag (except a Packer intermediate, which keeps it until its run removes it).
+    if [ "$in_place" = true ]; then
+        qm set "$vmid" --tags "$(final_tags "$vmid" "$RUN_PACKER")" \
+            || { echo "Error: failed to tag VMID $vmid" >&2; return 1; }
+    fi
     qm template "$vmid" \
         || { echo "Error: failed to convert VMID $vmid to a template" >&2; return 1; }
     PENDING_VMID=""
@@ -670,7 +746,7 @@ create_template() {
         promote_template "$temp" "$vmid" "$template_name" "$RUN_PACKER" || return 1
     else
         echo "Creating template $template_name (VMID: $vmid)"
-        build_vm "$vmid" "$template_name" "$image" "$proxmox_storage" || { discard_pending; return 1; }
+        build_vm "$vmid" "$template_name" "$image" "$proxmox_storage" true || { discard_pending; return 1; }
     fi
 }
 
@@ -682,6 +758,9 @@ create_template() {
 manage_vmid_lifecycle() {
     local vmid="$1" rid
 
+    # Recovered from an interrupted promotion earlier in this run: nothing left to do.
+    [[ "$RESUMED_VMIDS" == *" $vmid "* ]] && return 0
+
     if [ "$REBUILD_TEMPLATES" = true ]; then
         return 0
     fi
@@ -691,7 +770,7 @@ manage_vmid_lifecycle() {
         # of an interrupted run (it is removed once Packer succeeds); replace it rather than
         # blocking the next run. Any other VM is never replaced without --rebuild-templates.
         rid="$(vm_run_id "$vmid")"
-        if [ "$RUN_PACKER" = true ] && vm_has_tag "$vmid" "$PACT_TAG_INTERMEDIATE" && [ "$rid" != "$PACT_RUN_ID" ]; then
+        if [ "$RUN_PACKER" = true ] && is_pact_vm "$vmid" && vm_has_tag "$vmid" "$PACT_TAG_INTERMEDIATE" && [ "$rid" != "$PACT_RUN_ID" ]; then
             echo "VMID $vmid is a leftover intermediate template from an interrupted run; replacing it."
         else
             echo "Error: VMID $vmid is already in use. Use --rebuild-templates to replace it, or choose a different VMID_BASE." >&2
@@ -699,7 +778,7 @@ manage_vmid_lifecycle() {
         fi
     fi
     # Check packer VMID only if packer is enabled
-    if [ "$RUN_PACKER" = true ]; then
+    if [ "$RUN_PACKER" = true ] && [[ "$RESUMED_VMIDS" != *" $((vmid + 100)) "* ]]; then
         if check_vmid_exists "$((vmid + 100))"; then
             echo "Error: Packer VMID $((vmid + 100)) is already in use. Use --rebuild-templates to replace it, or choose a different VMID_BASE." >&2
             return 1
@@ -760,6 +839,9 @@ cleanup_on_exit() {
 trap cleanup_on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
+# Never die from a write to a closed output channel (a vanished ssh client): the exit handler
+# above must still get to remove the VM that is being built.
+trap '' PIPE
 
 # `qm set --sshkeys` reads its keys from a file (one OpenSSH public key per line), so write
 # the resolved key content out once and reuse the same file for every selected distro.
@@ -802,6 +884,20 @@ if [ -n "$DISCARD_TEMP" ]; then
     exit 0
 fi
 
+# Remove the Packer intermediate base at VMID $DESTROY_INTERMEDIATE once its Packer template
+# is in place. Only a VM that carries the pact and pact-intermediate tags AND this run's
+# run tag is removed; anything else is left alone.
+if [ -n "$DESTROY_INTERMEDIATE" ]; then
+    check_vmid_exists "$DESTROY_INTERMEDIATE" || exit 0
+    if is_pact_vm "$DESTROY_INTERMEDIATE" && vm_has_tag "$DESTROY_INTERMEDIATE" "$PACT_TAG_INTERMEDIATE" \
+            && [ "$(vm_run_id "$DESTROY_INTERMEDIATE")" = "$PACT_RUN_ID" ]; then
+        qm destroy "$DESTROY_INTERMEDIATE" || exit 1
+        exit 0
+    fi
+    echo "Error: VMID $DESTROY_INTERMEDIATE is not an intermediate template of this run; not removing it." >&2
+    exit 1
+fi
+
 # Move a finished Packer template from its temporary VMID into place. The temporary VM is
 # tagged first (a custom Packer template may not have done it), so a promotion that is
 # interrupted can be recognised and resumed by the next run.
@@ -814,7 +910,7 @@ if [ -n "$PROMOTE_FROM" ] || [ -n "$PROMOTE_TO" ]; then
         echo "Error: refusing to promote VMID $PROMOTE_FROM to $PROMOTE_TO (not its temporary VMID)." >&2
         exit 1
     fi
-    if check_vmid_exists "$PROMOTE_FROM" && ! qm set "$PROMOTE_FROM" --tags "$(run_tags)"; then
+    if check_vmid_exists "$PROMOTE_FROM" && ! qm set "$PROMOTE_FROM" --tags "$(temp_tags "$PROMOTE_FROM")"; then
         echo "Error: could not tag the Packer template at VMID $PROMOTE_FROM." >&2
         exit 1
     fi
@@ -857,6 +953,11 @@ for distro_config in "${DISTRO_METADATA[@]}"; do
 
     vmid=$((VMID_BASE + offset))
     template_name="Template-${distro_name}"
+
+    if [[ "$RESUMED_VMIDS" == *" $vmid "* ]]; then
+        echo "Template for VMID $vmid was recovered from an interrupted run; nothing to build for ${distro_name}."
+        continue
+    fi
 
     # Build the template (existing VMs are only replaced after the new one is built)
     echo "Creating base ${distro_name} Template"

@@ -13,7 +13,7 @@
 # host is added to known_hosts, a CHANGED key is refused. The user's ~/.ssh/known_hosts is
 # used unless SSH_KNOWN_HOSTS_PATH names another file.
 pact_ssh_init() {
-    SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+    SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
     [ -n "${SSH_KNOWN_HOSTS_PATH:-}" ] && SSH_OPTS+=(-o "UserKnownHostsFile=$SSH_KNOWN_HOSTS_PATH")
     [ -n "${SSH_PRIVATE_KEY_PATH:-}" ] && SSH_OPTS=(-i "$SSH_PRIVATE_KEY_PATH" "${SSH_OPTS[@]}")
     return 0

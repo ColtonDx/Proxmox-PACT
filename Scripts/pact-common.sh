@@ -34,6 +34,10 @@ PACT_RE_HOST='^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$'
 PACT_RE_NODE='^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$'
 PACT_RE_DISTROS='^[a-z0-9]+(,[a-z0-9]+)*$'
 PACT_RE_RUN_ID='^[0-9]{1,30}$'
+# A Cloud-Init password that already is a crypt hash; Proxmox keeps such a value as it is
+# (its own pattern: ^\$(?:[156]|2[ay])(\$.+){2}).
+# shellcheck disable=SC2016  # a pattern, not an expansion
+PACT_RE_CRYPT_HASH='^\$([156]|2[ay])(\$.+){2}'
 
 # True when $1 is an acceptable VMID_BASE.
 pact_valid_vmid_base() {
