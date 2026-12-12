@@ -408,12 +408,22 @@ manage_vmid_lifecycle() {
 
 apt-get install libguestfs-tools -y > /dev/null 2>&1
 
-# Working directory for downloaded images. Absolute path so `qm ... import-from` resolves
-# correctly no matter which user/home the script runs from.
-WORKING_DIR="$(pwd)/workingdir"
-mkdir -p "$WORKING_DIR"
+# Private working directory for downloaded images, created fresh for every run with
+# mktemp so concurrent runs (and other tools) never share it, and so we never touch a
+# directory we did not create. Absolute path so `qm ... import-from` resolves correctly no
+# matter which user/home the script runs from. Cloud images are several GB, so it lives
+# next to this script by default (build.sh puts the script in its own per-run directory
+# under the login directory) rather than in a possibly small /tmp; set PACT_WORK_BASE to
+# use another location with enough free space.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK_BASE="${PACT_WORK_BASE:-$SCRIPT_DIR}"
+if ! WORKING_DIR="$(mktemp -d "$WORK_BASE/pact_images.XXXXXX")"; then
+    echo "Error: could not create a working directory under $WORK_BASE (set PACT_WORK_BASE to a writable path with free space)." >&2
+    exit 1
+fi
 # The downloaded cloud images are imported into Proxmox storage during template creation,
-# so remove them (and the working dir) when we exit — on success or failure.
+# so remove them (and the working dir) when we exit - on success or failure. Only the
+# directory created above is ever removed.
 trap 'rm -rf "$WORKING_DIR"' EXIT
 
 # `qm set --sshkeys` reads its keys from a file (one OpenSSH public key per line), so write
@@ -422,6 +432,34 @@ CLOUDINIT_SSHKEYS_FILE=""
 if [ "$CUSTOMIZE_CLOUDINIT" = true ] && [ -n "$CLOUDINIT_SSH_KEYS" ]; then
     CLOUDINIT_SSHKEYS_FILE="$WORKING_DIR/cloudinit_authorized_keys"
     printf '%s\n' "$CLOUDINIT_SSH_KEYS" > "$CLOUDINIT_SSHKEYS_FILE"
+fi
+
+# Host-level lock: VMIDs are a host-wide resource, so two runs (even from different
+# working directories or users) must not create/destroy templates at the same time. A
+# second run waits for the first to finish (up to PACT_LOCK_TIMEOUT seconds, default 3600)
+# and then fails with a clear message; waiting is friendlier than failing at once because
+# a queued run (e.g. a scheduled rebuild) just proceeds when the host is free.
+LOCK_FILE=""
+for _lockdir in /run/lock /var/lock "${TMPDIR:-/tmp}"; do
+    if [ -d "$_lockdir" ] && [ -w "$_lockdir" ]; then
+        LOCK_FILE="$_lockdir/pact-proxmox.lock"
+        break
+    fi
+done
+if [ -z "$LOCK_FILE" ]; then
+    echo "Error: no writable directory for the run lock (tried /run/lock, /var/lock, TMPDIR)." >&2
+    exit 1
+fi
+if ! exec 9>>"$LOCK_FILE"; then
+    echo "Error: cannot open lock file $LOCK_FILE" >&2
+    exit 1
+fi
+if ! flock -n 9; then
+    echo "Another PACT template build is running on this host; waiting for it to finish..."
+    if ! flock -w "${PACT_LOCK_TIMEOUT:-3600}" 9; then
+        echo "Error: timed out waiting for the other PACT run to finish (lock: $LOCK_FILE)." >&2
+        exit 1
+    fi
 fi
 
 # Process all selected distros

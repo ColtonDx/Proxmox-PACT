@@ -62,6 +62,11 @@ variable "vmid" {
   description = "VM ID for the build"
 }
 
+variable "clone_vm_id" {
+  type        = number
+  description = "VMID of the base template to clone (the distro's base VMID: VMID_BASE + offset). Cloned by ID because Proxmox template names are not unique."
+}
+
 variable "distro" {
   type        = string
   description = "Distribution to build (debian12, debian13, ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610, fedora44, fedora45)"
@@ -83,36 +88,28 @@ variable "ansible_varfile" {
 locals {
   distro_config = {
     debian12 = {
-      template_name = "Template-Debian-12"
-      vm_name       = "PACT-Debian-12"
+      vm_name = "PACT-Debian-12"
     }
     debian13 = {
-      template_name = "Template-Debian-13"
-      vm_name       = "PACT-Debian-13"
+      vm_name = "PACT-Debian-13"
     }
     ubuntu2204 = {
-      template_name = "Template-Ubuntu-2204"
-      vm_name       = "PACT-Ubuntu-2204"
+      vm_name = "PACT-Ubuntu-2204"
     }
     ubuntu2404 = {
-      template_name = "Template-Ubuntu-2404"
-      vm_name       = "PACT-Ubuntu-2404"
+      vm_name = "PACT-Ubuntu-2404"
     }
     ubuntu2604 = {
-      template_name = "Template-Ubuntu-2604"
-      vm_name       = "PACT-Ubuntu-2604"
+      vm_name = "PACT-Ubuntu-2604"
     }
     ubuntu2610 = {
-      template_name = "Template-Ubuntu-2610"
-      vm_name       = "PACT-Ubuntu-2610"
+      vm_name = "PACT-Ubuntu-2610"
     }
     fedora44 = {
-      template_name = "Template-Fedora-44"
-      vm_name       = "PACT-Fedora-44"
+      vm_name = "PACT-Fedora-44"
     }
     fedora45 = {
-      template_name = "Template-Fedora-45"
-      vm_name       = "PACT-Fedora-45"
+      vm_name = "PACT-Fedora-45"
     }
   }
 
@@ -133,7 +130,7 @@ source "proxmox-clone" "vm" {
   vm_id                = "${var.vmid}"
   vm_name              = local.config.vm_name
   template_description = "An Image Customized by Packer. Distribution: ${var.distro}. Build Date: ${local.build_time}"
-  clone_vm             = local.config.template_name
+  clone_vm_id          = var.clone_vm_id
   ssh_username         = "root"
   qemu_agent           = true
 
