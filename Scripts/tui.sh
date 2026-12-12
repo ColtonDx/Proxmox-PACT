@@ -317,7 +317,7 @@ penguin_help_text() {
             echo "The Proxmox storage pool that holds the template disks. The default local-lvm exists on a standard single-node install. If you use ZFS, Ceph, or a NAS, name that pool instead - local-zfs, ceph-vm, and so on. Whatever you pick has to allow disk images, and 'pvesm status' on the host lists the pools you have."
             ;;
         rebuild)
-            echo "This decides what happens when a VMID you are about to build is already taken. Answer Yes and PACT deletes the existing VM or template at that ID first, then builds fresh - this destroys whatever is there, so be certain those IDs hold old templates and not VMs you care about. Answer No and the build stops on a conflict instead, which is the safe choice."
+            echo "This decides what happens when a VMID you are about to build is already taken. Answer Yes and PACT builds the replacement first (at a temporary ID) and only then removes the existing VM or template at that ID and moves the new one in, so a failed build leaves the old template alone. The old one is still destroyed once the replacement is ready, so be certain those IDs hold old templates and not VMs you care about. Answer No and the build stops on a conflict instead, which is the safe choice."
             ;;
         token_id)
             echo "Packer talks to the Proxmox API rather than using SSH, so it needs an API token. The ID looks like root@pam!packer - the user, then an exclamation mark, then the token name. You create it in the Proxmox UI under Datacenter, Permissions, API Tokens. Give it privileges on the storage and VMs, and uncheck Privilege Separation unless you plan to assign permissions to the token yourself."

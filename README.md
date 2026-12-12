@@ -87,7 +87,9 @@ logs stay clean.
 | `--local` | Run on the Proxmox host, no SSH |
 | `--proxmox-host=HOST` | Proxmox hostname or IP (default `pve.local`) |
 | `--proxmox-ssh-user=USER` | SSH user (default `root`) |
-| `--proxmox-ssh-password=PASS` / `--ssh-private-key-path=PATH` | Auth |
+| `--proxmox-ssh-password=PASS` / `--ssh-private-key-path=PATH` | Auth (prefer an SSH key, or `PACT_PROXMOX_SSH_PASSWORD`; see [Security notes](#security-notes)) |
+| `--ssh-known-hosts-path=PATH` | known_hosts file for the Proxmox host key (default `~/.ssh/known_hosts`) |
+| `--packer-verify-tls` | Verify the Proxmox API certificate in Packer (default off; see [Security notes](#security-notes)) |
 | `--proxmox-storage=POOL` | Storage pool (default `local-lvm`) |
 | `--build-distros=LIST` | `all`, a family (`debian`/`ubuntu`/`fedora`), or names |
 | `--run-packer` | Enable Packer customization (needs API token flags) |
@@ -95,6 +97,51 @@ logs stay clean.
 | `--dry-run` | Print the plan and exit — no host or credentials needed |
 
 Full flag list and answerfile settings: **[CLI Reference](../../wiki/CLI-Reference)**.
+
+## Replacing templates safely
+
+`--rebuild-templates` never removes a template before its replacement exists. The new
+template is built at a temporary VMID (`900000000 + the final VMID`, e.g. `900000802`
+for `802`), and every `qm` step is checked. If anything fails, only the temporary VM is
+removed and the existing template stays exactly as it was. When the build succeeds the
+old template is removed and the new one is full-cloned into the final VMID (Proxmox
+cannot renumber a VM), marked as a template, and the temporary VM is deleted. That last
+swap is the only moment without a template at the VMID; if the clone fails there, the
+finished replacement is kept at the temporary VMID and the error shows the `qm clone`
+command to finish by hand. A VMID that is free is built in place and removed again if
+any step fails, so a failed run never leaves a half-built VM behind.
+
+With `--run-packer`, Packer builds at a temporary VMID too and is moved into `base + 100`
+only on success, so a failed Packer run leaves the existing customized template alone.
+The base template is an intermediate (its description contains `pact-intermediate`) and
+is removed after its Packer template is in place. If a run is interrupted, the leftover
+base is recognised by that mark and replaced automatically on the next run; it never
+blocks it. Temporary VMs from an interrupted run are cleaned up the same way, but only
+when they are recognisably PACT's: anything else found in the temporary range is left
+alone and reported. Keep `VMID_BASE` between 100 and 99999000 so the ranges never overlap.
+
+## Security notes
+
+- **SSH host keys** are trusted on first use (`StrictHostKeyChecking=accept-new`): an
+  unknown host is added to `~/.ssh/known_hosts`, a changed key is refused. Point to a
+  dedicated file with `--ssh-known-hosts-path=PATH`, `PACT_SSH_KNOWN_HOSTS_PATH` or
+  `SSH_KNOWN_HOSTS_PATH` in an answerfile. Earlier versions disabled host key checking.
+- **Secrets** are not passed on command lines: the SSH password goes to `sshpass -e`
+  through the environment, and the Packer API token reaches Packer as `PKR_VAR_*`
+  variables. The flags `--proxmox-ssh-password=`, `--packer-token-secret=` and
+  `--cloudinit-password=` still work but print a warning, because values typed on the
+  command line end up in shell history. Prefer `PACT_PROXMOX_SSH_PASSWORD`,
+  `PACT_PACKER_TOKEN_SECRET`, `PACT_CLOUDINIT_PASSWORD` or an answerfile.
+- **Packer TLS**: Proxmox ships a self-signed certificate, so Packer skips verification of
+  the API certificate by default (`insecure_skip_tls_verify`). If your API has a trusted
+  certificate, turn verification on with `--packer-verify-tls`, `PACT_PACKER_VERIFY_TLS=true`
+  or `PACKER_VERIFY_TLS=true`; in a custom Packer template, declare the
+  `proxmox_insecure_skip_tls_verify` variable (see `Packer/Templates/universal.pkr.hcl`).
+- **Input checks**: the host, SSH user, storage pool, target node, distro list, Cloud-Init
+  user and VMID base are validated against strict patterns before anything is sent to the
+  Proxmox host, and every remote command is built with each argument shell-quoted.
+- `libguestfs-tools` (for `virt-customize`) is only installed on the Proxmox host when it
+  is missing, and the build stops with the installer's error if that fails.
 
 ## Image verification
 

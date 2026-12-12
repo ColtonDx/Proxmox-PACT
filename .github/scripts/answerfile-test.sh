@@ -70,6 +70,11 @@ check "nothing executed (malicious lines)" "absent" "$([ -e "$WORK/pwned" ] && e
 check "malicious lines make the load fail" "rc=1" "$(head -n1 "$WORK/out")"
 check "PATH was not overwritten" "no" "$(grep -q '^PATH=/nonexistent' "$WORK/out" && echo yes || echo no)"
 
+# Transport/TLS keys are allowlisted.
+out="$(run $'SSH_KNOWN_HOSTS_PATH=/etc/pact/known_hosts\nPACKER_VERIFY_TLS=true' SSH_KNOWN_HOSTS_PATH PACKER_VERIFY_TLS)"
+check "SSH_KNOWN_HOSTS_PATH and PACKER_VERIFY_TLS are accepted" $'rc=0\nSSH_KNOWN_HOSTS_PATH=/etc/pact/known_hosts\nPACKER_VERIFY_TLS=true' "$out"
+check "  and produce no warning" "0" "$(wc -c < "$WORK/err" | tr -d ' ')"
+
 # Unknown key: warning, ignored, rc 0, known keys still applied.
 out="$(run $'X=1\nVMID_BASE=950' VMID_BASE X)"
 check "unknown key ignored" $'rc=0\nVMID_BASE=950\nX=<unset>' "$out"

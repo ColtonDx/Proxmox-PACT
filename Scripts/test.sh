@@ -177,12 +177,17 @@ log_warn()    { echo "  ${C_YELLOW}WARN${C_RESET} $*"; }
 # Run a command on the Proxmox host (over SSH, or locally with --local).
 pve_exec() {
     local cmd="$1"
+    local -a ssh_opts=(-o StrictHostKeyChecking=accept-new)
+    # Same trust model as build.sh: trust-on-first-use against the user's known_hosts, or a
+    # specific file via PACT_SSH_KNOWN_HOSTS_PATH.
+    [ -n "${PACT_SSH_KNOWN_HOSTS_PATH:-}" ] && ssh_opts+=(-o "UserKnownHostsFile=$PACT_SSH_KNOWN_HOSTS_PATH")
     if [ "$PROXMOX_IS_REMOTE" = true ]; then
         if [ -n "$SSH_PRIVATE_KEY_PATH" ]; then
-            ssh -i "$SSH_PRIVATE_KEY_PATH" -o StrictHostKeyChecking=no \
+            ssh -i "$SSH_PRIVATE_KEY_PATH" "${ssh_opts[@]}" \
                 "$PROXMOX_SSH_USER@$PROXMOX_HOST" "$cmd"
         else
-            sshpass -p "$PROXMOX_SSH_PASSWORD" ssh -o StrictHostKeyChecking=no \
+            # -e reads the password from SSHPASS, set for this one command only.
+            SSHPASS="$PROXMOX_SSH_PASSWORD" sshpass -e ssh "${ssh_opts[@]}" \
                 "$PROXMOX_SSH_USER@$PROXMOX_HOST" "$cmd"
         fi
     else
@@ -419,17 +424,21 @@ build_variable_mode() {
         --build-distros="$BUILD_DISTROS"
         --rebuild-templates
     )
+    # Secrets go through PACT_* environment variables rather than CLI flags, so they never
+    # appear in the process list or shell history.
+    local -a build_env=("PACT_VMID_BASE=$TEST_VMID_BASE")
     if [ -n "$SSH_PRIVATE_KEY_PATH" ]; then
         build_args+=("--ssh-private-key-path=$SSH_PRIVATE_KEY_PATH")
     else
-        build_args+=("--proxmox-ssh-password=$PROXMOX_SSH_PASSWORD")
+        build_env+=("PACT_PROXMOX_SSH_PASSWORD=$PROXMOX_SSH_PASSWORD")
     fi
     [ "$PROXMOX_IS_REMOTE" = false ] && build_args+=("--local")
     if [ "$RUN_PACKER" = true ]; then
-        build_args+=("--run-packer" "--packer-token-id=$PACKER_TOKEN_ID" "--packer-token-secret=$PACKER_TOKEN_SECRET")
+        build_args+=("--run-packer" "--packer-token-id=$PACKER_TOKEN_ID")
+        build_env+=("PACT_PACKER_TOKEN_SECRET=$PACKER_TOKEN_SECRET")
     fi
 
-    ( cd "$REPO_ROOT" && PACT_VMID_BASE="$TEST_VMID_BASE" ./Scripts/build.sh "${build_args[@]}" )
+    ( cd "$REPO_ROOT" && export "${build_env[@]}" && ./Scripts/build.sh "${build_args[@]}" )
 }
 
 # Build in ANSWERFILE mode: write a temp answerfile and let build.sh load it.

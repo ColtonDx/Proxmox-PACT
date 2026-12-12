@@ -36,12 +36,16 @@
 #
 # CLI argument options:
 #   --run-packer                       Enable Packer customization phase
-#   --rebuild-templates                   Delete existing VMs before rebuilding (destructive)
+#   --rebuild-templates                   Replace existing templates (the old one is only removed
+#                                  once its replacement has been built successfully)
 #   --local                        Run directly on Proxmox host (no SSH needed)
 #   --proxmox-host=HOSTNAME        Proxmox hostname or IP address
 #   --proxmox-ssh-user=USERNAME        SSH username for Proxmox (default: root)
 #   --proxmox-ssh-password=PASS    SSH password for Proxmox authentication
 #   --ssh-private-key-path=PATH   Path to SSH private key for authentication
+#   --ssh-known-hosts-path=PATH    known_hosts file for the Proxmox host key (default: ~/.ssh/known_hosts).
+#                                  New hosts are trusted on first use (StrictHostKeyChecking=accept-new);
+#                                  a changed host key is always refused.
 #   --proxmox-storage=POOL         Proxmox storage pool name (default: local-lvm)
 #   --build-distros=LIST               Comma-separated list of distros to build (e.g., debian12,ubuntu2404)
 #                                  Also accepts: all, debian, ubuntu, fedora
@@ -53,6 +57,8 @@
 #   --custom-ansible-varfile=PATH  Path to custom variables file for Ansible in Packer
 #   --packer-token-id=TOKEN        Proxmox API Token ID for Packer
 #   --packer-token-secret=SEC      Proxmox API Token Secret for Packer
+#   --packer-verify-tls[=true|false]  Verify the Proxmox API's TLS certificate in Packer (default: off,
+#                                  because Proxmox ships a self-signed certificate)
 #   --skip-checksum-verify         Skip verifying downloaded images against published checksums
 #   --customize-cloudinit          Bake Cloud-Init defaults (username/password/SSH key) into templates
 #   --cloudinit-user=USER          Cloud-Init default username (requires --customize-cloudinit)
@@ -67,12 +73,14 @@
 #   PROXMOX_SSH_USER               SSH username (overridden by CLI args)
 #   PROXMOX_SSH_PASSWORD           SSH password (overridden by CLI args)
 #   SSH_PRIVATE_KEY_PATH           SSH key path (overridden by CLI args)
+#   SSH_KNOWN_HOSTS_PATH           known_hosts file for the Proxmox host key (default: ~/.ssh/known_hosts)
+#   PACKER_VERIFY_TLS              Verify the Proxmox API TLS certificate in Packer (true/false, default: false)
 #   PROXMOX_STORAGE                Storage pool name (overridden by CLI args)
 #   VMID_BASE                      Base VMID for templates (override with PACT_VMID_BASE env var)
 #   BUILD_DISTROS                   Distros to build, comma-separated (overridden by CLI args)
 #   PROXMOX_IS_REMOTE              Use SSH to Proxmox (true/false, default: true)
 #   RUN_PACKER                     Enable Packer customization (true/false, default: false)
-#   REBUILD_TEMPLATES                     Delete existing VMs before building (true/false, default: false)
+#   REBUILD_TEMPLATES                     Replace existing templates (true/false, default: false)
 #   PACKER_TOKEN_ID                Proxmox API Token ID (required if RUN_PACKER=true)
 #   PACKER_TOKEN_SECRET            Proxmox API Token Secret (required if RUN_PACKER=true)
 #   CUSTOM_PACKERFILE              Custom Packer template path (optional)
@@ -189,6 +197,9 @@ REBUILD_TEMPLATES=false
 INTERACTIVE_MODE=false
 DRY_RUN=false
 SSH_PRIVATE_KEY_PATH=""
+SSH_KNOWN_HOSTS_PATH=""
+# Proxmox ships a self-signed certificate, so Packer skips API TLS verification unless asked.
+PACKER_VERIFY_TLS=false
 # On a Proxmox host, default to local execution; otherwise default to remote (SSH).
 if [ "$ON_PROXMOX" = true ]; then PROXMOX_IS_REMOTE=false; else PROXMOX_IS_REMOTE=true; fi
 CUSTOM_PACKERFILE=""
@@ -246,6 +257,8 @@ fi
 [ -n "${PACT_REBUILD_TEMPLATES:-}" ] && REBUILD_TEMPLATES="${PACT_REBUILD_TEMPLATES}"
 [ -n "${PACT_INTERACTIVE_MODE:-}" ] && INTERACTIVE_MODE="${PACT_INTERACTIVE_MODE}"
 [ -n "${PACT_SSH_PRIVATE_KEY_PATH:-}" ] && SSH_PRIVATE_KEY_PATH="${PACT_SSH_PRIVATE_KEY_PATH}"
+[ -n "${PACT_SSH_KNOWN_HOSTS_PATH:-}" ] && SSH_KNOWN_HOSTS_PATH="${PACT_SSH_KNOWN_HOSTS_PATH}"
+[ -n "${PACT_PACKER_VERIFY_TLS:-}" ] && PACKER_VERIFY_TLS="${PACT_PACKER_VERIFY_TLS}"
 [ -n "${PACT_PROXMOX_IS_REMOTE:-}" ] && PROXMOX_IS_REMOTE="${PACT_PROXMOX_IS_REMOTE}"
 [ -n "${PACT_CUSTOM_PACKERFILE:-}" ] && CUSTOM_PACKERFILE="${PACT_CUSTOM_PACKERFILE}"
 [ -n "${PACT_CUSTOM_ANSIBLE_PLAYBOOK:-}" ] && CUSTOM_ANSIBLE_PLAYBOOK="${PACT_CUSTOM_ANSIBLE_PLAYBOOK}"
@@ -447,11 +460,15 @@ Options:
   --interactive              Prompt the user for all settings interactively.
   --no-tui                   Plain prompts: no colors, boxes, or ASCII penguin.
   --run-packer               Run Packer builds for image customization.
-  --rebuild-templates             Delete existing VMs before building new ones (destructive).
+  --rebuild-templates        Replace existing templates (destructive, but the old template is only
+                             removed once its replacement has been built successfully).
   --proxmox-host=HOSTNAME    Proxmox hostname or IP address (default: pve.local).
   --proxmox-ssh-user=USER    SSH username for Proxmox (default: root).
-  --proxmox-ssh-password=PASS  SSH password for Proxmox authentication.
+  --proxmox-ssh-password=PASS  SSH password for Proxmox authentication (prefer PACT_PROXMOX_SSH_PASSWORD
+                             or an answerfile: command-line values end up in shell history).
   --ssh-private-key-path=PATH  Path to SSH private key for authentication.
+  --ssh-known-hosts-path=PATH  known_hosts file used to check the Proxmox host key (default: ~/.ssh/known_hosts;
+                             unknown hosts are trusted on first use, changed keys are refused).
   --proxmox-storage=POOL     Proxmox storage pool name (default: local-lvm).
   --proxmox-target-node=NODE Proxmox target node for Packer (default: pve).
   --local                    Run directly on Proxmox host (no SSH needed).
@@ -462,7 +479,10 @@ Options:
   --custom-ansible-playbook=PATH  Path or URL to custom Ansible playbook for Packer customization.
   --custom-ansible-varfile=PATH  Path or URL to custom variables file for Ansible playbook (default: ./Ansible/Variables/vars.yml).
   --packer-token-id=TOKEN    Proxmox API Token ID for Packer (required with --run-packer).
-  --packer-token-secret=SEC  Proxmox API Token Secret for Packer (required with --run-packer).
+  --packer-token-secret=SEC  Proxmox API Token Secret for Packer (required with --run-packer; prefer
+                             PACT_PACKER_TOKEN_SECRET or an answerfile).
+  --packer-verify-tls[=true|false]  Verify the Proxmox API TLS certificate in Packer (default: off,
+                             since Proxmox uses a self-signed certificate unless you installed one).
   --skip-checksum-verify     Do not verify downloaded images against the distro's published
                              checksum (verification is on by default).
   --customize-cloudinit      Bake Cloud-Init defaults (username/password/SSH key) into the templates.
@@ -483,6 +503,12 @@ Notes:
   - --customize-cloudinit requires at least one of --cloudinit-user, --cloudinit-password,
     --cloudinit-ssh-keys, or --cloudinit-ssh-key-file.
 EOF
+}
+
+# One-line warning for CLI flags that carry a secret: the value is visible in shell history
+# and in the process list while the script runs. The flags keep working.
+warn_secret_flag() {
+    echo "Warning: $1 puts a secret on the command line (shell history, process list). Prefer $2 or an answerfile." >&2
 }
 
 # Parse CLI arguments
@@ -517,9 +543,19 @@ for arg in "$@"; do
             ;;
         --proxmox-ssh-password=*)
             PROXMOX_SSH_PASSWORD="${arg#*=}"
+            warn_secret_flag "--proxmox-ssh-password" "PACT_PROXMOX_SSH_PASSWORD"
             ;;
         --ssh-private-key-path=*)
             SSH_PRIVATE_KEY_PATH="${arg#*=}"
+            ;;
+        --ssh-known-hosts-path=*)
+            SSH_KNOWN_HOSTS_PATH="${arg#*=}"
+            ;;
+        --packer-verify-tls|--packer-verify-tls=true)
+            PACKER_VERIFY_TLS=true
+            ;;
+        --packer-verify-tls=false)
+            PACKER_VERIFY_TLS=false
             ;;
         --proxmox-storage=*)
             PROXMOX_STORAGE="${arg#*=}"
@@ -553,6 +589,7 @@ for arg in "$@"; do
             ;;
         --packer-token-secret=*)
             PACKER_TOKEN_SECRET="${arg#*=}"
+            warn_secret_flag "--packer-token-secret" "PACT_PACKER_TOKEN_SECRET"
             ;;
         --skip-checksum-verify|--skip-checksum-verify=true)
             SKIP_CHECKSUM_VERIFY=true
@@ -571,6 +608,7 @@ for arg in "$@"; do
             ;;
         --cloudinit-password=*)
             CLOUDINIT_PASSWORD="${arg#*=}"
+            warn_secret_flag "--cloudinit-password" "PACT_CLOUDINIT_PASSWORD"
             ;;
         --cloudinit-ssh-keys=*)
             CLOUDINIT_SSH_KEYS="${arg#*=}"
@@ -800,8 +838,8 @@ if [ "$INTERACTIVE_MODE" = true ]; then
 
     # Ask about rebuild with VMID information displayed
     tui_step "Existing VMs"
-    tui_warn "Rebuilding DELETES any VM already using the VMIDs above."
-    ask_yesno REBUILD_TEMPLATES "Delete existing VMs before building?" N rebuild
+    tui_warn "Rebuilding REPLACES any VM already using the VMIDs above (the old one is removed only after its replacement is built)."
+    ask_yesno REBUILD_TEMPLATES "Replace existing templates?" N rebuild
 
     # If Packer is enabled, ask for Packer configuration
     if [ "$RUN_PACKER" = true ]; then
@@ -871,6 +909,49 @@ if [ "$INTERACTIVE_MODE" = false ]; then
     fi
 fi
 
+# Strict validation of every value that is later placed in a remote command, an ssh/qm
+# argument or a VMID calculation. Anything outside these patterns is rejected here, before
+# any connection is made. (The remote commands are additionally built with printf %q, so
+# this is a second layer, not the only one.)
+invalid_input() {
+    echo "Error: invalid $1: '$2' ($3)" >&2
+    exit 1
+}
+if [ "$PROXMOX_IS_REMOTE" = true ]; then
+    [[ "$PROXMOX_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$ ]] \
+        || invalid_input "Proxmox host" "$PROXMOX_HOST" "letters, digits, '.', '-', ':' only; must not start with '-'"
+    [[ "$PROXMOX_SSH_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]] \
+        || invalid_input "SSH user (PROXMOX_SSH_USER)" "$PROXMOX_SSH_USER" "letters, digits, '_', '.', '-' only; up to 32 characters; must not start with a digit or '-'"
+fi
+[[ "$PROXMOX_STORAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] \
+    || invalid_input "storage pool (PROXMOX_STORAGE)" "$PROXMOX_STORAGE" "letters, digits, '.', '_', '-' only"
+if [ "$RUN_PACKER" = true ]; then
+    [[ "$PROXMOX_TARGET_NODE" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$ ]] \
+        || invalid_input "target node (PROXMOX_TARGET_NODE)" "$PROXMOX_TARGET_NODE" "letters, digits, '.', '-' only"
+fi
+[[ -z "$BUILD_DISTROS" || "$BUILD_DISTROS" =~ ^[a-z0-9]+(,[a-z0-9]+)*$ ]] \
+    || invalid_input "distro list (BUILD_DISTROS)" "$BUILD_DISTROS" "comma-separated lowercase names such as debian12,ubuntu2404"
+if [ -n "$CLOUDINIT_USER" ]; then
+    [[ "$CLOUDINIT_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]] \
+        || invalid_input "Cloud-Init user (CLOUDINIT_USER)" "$CLOUDINIT_USER" "letters, digits, '_', '.', '-' only; up to 32 characters; must not start with a digit or '-'"
+fi
+# VMIDs: Proxmox allows 100 and up. PACT uses VMID_BASE + offset (+100 with Packer) and, while
+# replacing a template, a temporary VMID of 900000000 + that VMID, so VMID_BASE is capped so
+# every one of those stays valid and the ranges can never overlap.
+if ! [[ "$VMID_BASE" =~ ^[1-9][0-9]{2,7}$ ]] || [ "$VMID_BASE" -gt 99999000 ]; then
+    echo "Error: VMID base must be an integer between 100 and 99999000 (got '$VMID_BASE')." >&2
+    echo "Set it via PACT_VMID_BASE, the answerfile (VMID_BASE=), or interactive mode." >&2
+    exit 1
+fi
+case "$PACKER_VERIFY_TLS" in true|false) ;; *) invalid_input "PACKER_VERIFY_TLS" "$PACKER_VERIFY_TLS" "must be true or false" ;; esac
+if [ -n "$SSH_KNOWN_HOSTS_PATH" ]; then
+    SSH_KNOWN_HOSTS_PATH="${SSH_KNOWN_HOSTS_PATH/#\~/$HOME}"
+    [[ "$SSH_KNOWN_HOSTS_PATH" =~ ^[A-Za-z0-9_./+@:,=-]+$ ]] \
+        || invalid_input "known_hosts path (SSH_KNOWN_HOSTS_PATH)" "$SSH_KNOWN_HOSTS_PATH" "no spaces or shell characters"
+    [ -d "$(dirname "$SSH_KNOWN_HOSTS_PATH")" ] \
+        || invalid_input "known_hosts path (SSH_KNOWN_HOSTS_PATH)" "$SSH_KNOWN_HOSTS_PATH" "directory does not exist"
+fi
+
 # Parse BUILD_DISTROS into SELECTED_DISTROS (set via --build-distros=, answerfile, env,
 # or interactive mode). expand_selected handles all/groups/ids and reports bad input.
 if [ -n "$BUILD_DISTROS" ]; then
@@ -905,13 +986,6 @@ fi
 if [ -z "$SELECTED_DISTROS" ]; then
     echo "Error: At least one distro must be selected" >&2
     echo "Use --interactive mode for guidance or set BUILD_DISTROS via CLI/config file" >&2
-    exit 1
-fi
-
-# Validate the VMID base is numeric (proxmox.sh does arithmetic with it).
-if ! [[ "$VMID_BASE" =~ ^[0-9]+$ ]]; then
-    echo "Error: VMID base must be a positive number (got '$VMID_BASE')." >&2
-    echo "Set it via PACT_VMID_BASE, the answerfile (VMID_BASE=), or interactive mode." >&2
     exit 1
 fi
 
@@ -976,25 +1050,100 @@ fi
 ################### PROXMOX SSH/SCP HELPERS
 #####################################################################################
 
+# ssh/scp options. Host keys are trusted on first use (accept-new): an unknown host is added
+# to known_hosts, a CHANGED key is refused. The user's ~/.ssh/known_hosts is used unless
+# --ssh-known-hosts-path / PACT_SSH_KNOWN_HOSTS_PATH / SSH_KNOWN_HOSTS_PATH names a file.
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+[ -n "$SSH_KNOWN_HOSTS_PATH" ] && SSH_OPTS+=(-o "UserKnownHostsFile=$SSH_KNOWN_HOSTS_PATH")
+[ -n "$SSH_PRIVATE_KEY_PATH" ] && SSH_OPTS=(-i "$SSH_PRIVATE_KEY_PATH" "${SSH_OPTS[@]}")
+
 # Run a command on the Proxmox host over SSH, using key or password auth automatically.
-# Extra arguments form the remote command; with no arguments ssh runs the login shell
-# reading commands from stdin (used for the build heredoc below).
+# The arguments are joined by ssh into ONE string that the remote shell parses, so callers
+# must pass either a complete shell snippet as a single argument or use pve_run, which
+# quotes every word. With no arguments ssh runs the login shell reading commands from stdin.
+# The password goes to sshpass through the SSHPASS variable (sshpass -e), set only for that
+# one command: it never appears on a command line.
 pve_ssh() {
+    # shellcheck disable=SC2029  # the remote command is meant to be expanded here, already quoted by the caller
     if [ -n "$SSH_PRIVATE_KEY_PATH" ]; then
-        ssh -i "$SSH_PRIVATE_KEY_PATH" -o StrictHostKeyChecking=no -o ConnectTimeout=15 "$PROXMOX_SSH_USER@$PROXMOX_HOST" "$@"
+        ssh "${SSH_OPTS[@]}" "$PROXMOX_SSH_USER@$PROXMOX_HOST" "$@"
     else
-        sshpass -p "$PROXMOX_SSH_PASSWORD" ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 "$PROXMOX_SSH_USER@$PROXMOX_HOST" "$@"
+        SSHPASS="$PROXMOX_SSH_PASSWORD" sshpass -e ssh "${SSH_OPTS[@]}" "$PROXMOX_SSH_USER@$PROXMOX_HOST" "$@"
     fi
+}
+
+# Run a command with arguments on the Proxmox host; each word is shell-quoted (printf %q) so
+# the remote shell sees exactly the arguments given here and nothing is re-parsed.
+pve_run() {
+    local cmd
+    printf -v cmd '%q ' "$@"
+    pve_ssh "$cmd"
 }
 
 # Copy a local file to the Proxmox host over SCP (key or password auth).
 pve_scp() {
     local src="$1" dest="$2"
     if [ -n "$SSH_PRIVATE_KEY_PATH" ]; then
-        scp -i "$SSH_PRIVATE_KEY_PATH" -o StrictHostKeyChecking=no -o ConnectTimeout=15 "$src" "$PROXMOX_SSH_USER@$PROXMOX_HOST:$dest"
+        scp "${SSH_OPTS[@]}" "$src" "$PROXMOX_SSH_USER@$PROXMOX_HOST:$dest"
     else
-        sshpass -p "$PROXMOX_SSH_PASSWORD" scp -o StrictHostKeyChecking=no -o ConnectTimeout=15 "$src" "$PROXMOX_SSH_USER@$PROXMOX_HOST:$dest"
+        SSHPASS="$PROXMOX_SSH_PASSWORD" sshpass -e scp "${SSH_OPTS[@]}" "$src" "$PROXMOX_SSH_USER@$PROXMOX_HOST:$dest"
     fi
+}
+
+# Run proxmox.sh on the Proxmox host (over SSH, or locally) with the given arguments and
+# return its exit status. The script is shipped to a fresh per-call working directory that
+# is removed afterwards. Every argument is quoted with printf %q for the remote shell.
+# Cloud-Init values travel in PACT_CI_*_B64 environment variables, and only for the build
+# call (first argument "build"; use "aux" for the Packer-phase helper calls).
+PROXMOX_RUN_SEQ=0
+run_proxmox_sh() {
+    local kind="$1"; shift
+    local rc wd q_args="" q_wd q_env="" q_fetch=":"
+    PROXMOX_RUN_SEQ=$((PROXMOX_RUN_SEQ + 1))
+    wd="${WORK_DIR_NAME}_${PROXMOX_RUN_SEQ}"
+
+    if [ "$PROXMOX_IS_REMOTE" = true ]; then
+        printf -v q_wd '%q' "./$wd"
+        printf -v q_args '%q ' "$@"
+        if [ "$kind" = build ]; then
+            printf -v q_env 'PACT_CI_USER_B64=%q PACT_CI_PASSWORD_B64=%q PACT_CI_SSHKEYS_B64=%q ' \
+                "$CI_USER_B64" "$CI_PASSWORD_B64" "$CI_SSHKEYS_B64"
+        fi
+        # Put proxmox.sh into a unique working directory on the host and run it there. From a
+        # clone we scp our (possibly locally edited) copy; when bootstrapped we have the host
+        # curl it straight from PACT_BASE_URL (it already needs outbound HTTPS for the images).
+        pve_run mkdir -p "./$wd" || return 1
+        if [ "$RUNNING_FROM_CLONE" = true ]; then
+            pve_scp "$SCRIPT_DIR/proxmox.sh" "./$wd" || { pve_run rm -rf "./$wd"; return 1; }
+        else
+            printf -v q_fetch 'curl -fsSL %q -o %q/proxmox.sh' "$PACT_BASE_URL/Scripts/proxmox.sh" "./$wd"
+        fi
+        # The script is fed to a bash on the host through stdin; proxmox.sh itself gets
+        # /dev/null as stdin so nothing it runs can swallow the rest of the script.
+        # shellcheck disable=SC2016  # $proxmox_rc must reach the remote shell unexpanded
+        printf '%s\n' \
+            "$q_fetch || { rm -rf $q_wd; exit 1; }" \
+            "chmod +x $q_wd/proxmox.sh" \
+            "${q_env}$q_wd/proxmox.sh ${q_args}< /dev/null" \
+            'proxmox_rc=$?' \
+            "rm -rf $q_wd" \
+            'exit $proxmox_rc' | pve_ssh bash -s
+        return "${PIPESTATUS[1]}"
+    fi
+
+    # Run proxmox.sh locally in a unique working directory
+    mkdir -p "./$wd" || return 1
+    cp "$SCRIPT_DIR/proxmox.sh" "./$wd/" || { rm -rf "./$wd"; return 1; }
+    chmod +x "./$wd/proxmox.sh"
+    if [ "$kind" = build ]; then
+        PACT_CI_USER_B64="$CI_USER_B64" PACT_CI_PASSWORD_B64="$CI_PASSWORD_B64" PACT_CI_SSHKEYS_B64="$CI_SSHKEYS_B64" \
+            "./$wd/proxmox.sh" "$@" < /dev/null
+    else
+        "./$wd/proxmox.sh" "$@" < /dev/null
+    fi
+    rc=$?
+    rm -rf "./$wd"
+    return "$rc"
 }
 
 #####################################################################################
@@ -1075,7 +1224,32 @@ start_packer() {
     done
 }
 
+# Temporary VMIDs: while a template is being replaced, the new one is built at
+# 900000000 + its final VMID so the existing template stays untouched until the new one is
+# complete. Read from proxmox.sh so both scripts always agree.
+PACT_TEMP_VMID_OFFSET="$(sed -n 's/^PACT_TEMP_VMID_OFFSET=\([0-9]*\).*/\1/p' "$SCRIPT_DIR/proxmox.sh" | head -1)"
+if ! [[ "$PACT_TEMP_VMID_OFFSET" =~ ^[0-9]+$ ]]; then
+    echo "Error: could not read PACT_TEMP_VMID_OFFSET from $SCRIPT_DIR/proxmox.sh" >&2
+    exit 1
+fi
+
+# Remove the intermediate base template once its Packer template is in place.
+destroy_intermediate() {
+    local vmid="$1"
+    echo "  Destroying intermediate VMID $vmid..."
+    if [ "$PROXMOX_IS_REMOTE" = true ]; then
+        pve_run qm destroy "$vmid" 2>/dev/null || true
+    else
+        qm destroy "$vmid" 2>/dev/null || true
+    fi
+}
+
 #Function that runs a single Packer build with the already-resolved files.
+#
+# The build runs at a temporary VMID; only when it succeeds is it moved into the final VMID
+# (replacing any existing template there). A failed Packer build therefore never touches the
+# existing template, and a failed run leaves behind only the base template, which carries
+# the pact-intermediate mark so the next run replaces it instead of failing on it.
 packer_build() {
     local distro_id="$1"
     local vmid="$2"
@@ -1084,6 +1258,7 @@ packer_build() {
     local packerfile="$5"
     local ansiblefile="$6"
     local ansiblevarfile="$7"
+    local temp_vmid=$((PACT_TEMP_VMID_OFFSET + vmid))
 
     # The default template clones the base template by VMID (names aren't unique in
     # Proxmox). Packer rejects -var for an undeclared variable, so only pass it to
@@ -1093,21 +1268,50 @@ packer_build() {
         extra_vars+=(-var "clone_vm_id=$base_vmid")
     fi
 
-    if ! packer build \
-        -var "proxmox_target_node=$PROXMOX_TARGET_NODE" \
-        -var "proxmox_api_url=https://${PROXMOX_HOST}:8006/api2/json" \
-        -var "proxmox_api_token_id=$PACKER_TOKEN_ID" \
-        -var "proxmox_api_token_secret=$PACKER_TOKEN_SECRET" \
-        -var "vmid=$vmid" \
-        -var "proxmox_storage=$PROXMOX_STORAGE" \
-        -var "distro=$distro_id" \
-        -var "ansible_playbook=$ansiblefile" \
-        -var "ansible_varfile=$ansiblevarfile" \
-        ${extra_vars[@]+"${extra_vars[@]}"} \
-        "$packerfile"; then
-        echo "Error: Packer build failed for $distro_name" >&2
+    local verify_tls_value=""
+    if [ "$PACKER_VERIFY_TLS" = true ]; then
+        if grep -Eq '^[[:space:]]*variable[[:space:]]+"proxmox_insecure_skip_tls_verify"' "$packerfile"; then
+            verify_tls_value=false
+        else
+            echo "Warning: $packerfile does not declare proxmox_insecure_skip_tls_verify; --packer-verify-tls has no effect on it." >&2
+        fi
+    fi
+
+    # Free the temporary VMID (removes a leftover PACT temporary VM from an earlier run).
+    if ! run_proxmox_sh aux "--discard-temp=$vmid"; then
+        echo "Error: temporary VMID $temp_vmid is not available for the Packer build of $distro_name" >&2
         return 1
     fi
+
+    # Secrets go to Packer through PKR_VAR_* environment variables (set only inside this
+    # subshell), never on the command line where `ps` could show them.
+    if ! (
+        export PKR_VAR_proxmox_api_token_id="$PACKER_TOKEN_ID"
+        export PKR_VAR_proxmox_api_token_secret="$PACKER_TOKEN_SECRET"
+        [ -n "$verify_tls_value" ] && export PKR_VAR_proxmox_insecure_skip_tls_verify="$verify_tls_value"
+        packer build \
+            -var "proxmox_target_node=$PROXMOX_TARGET_NODE" \
+            -var "proxmox_api_url=https://${PROXMOX_HOST}:8006/api2/json" \
+            -var "vmid=$temp_vmid" \
+            -var "proxmox_storage=$PROXMOX_STORAGE" \
+            -var "distro=$distro_id" \
+            -var "ansible_playbook=$ansiblefile" \
+            -var "ansible_varfile=$ansiblevarfile" \
+            ${extra_vars[@]+"${extra_vars[@]}"} \
+            "$packerfile"
+    ); then
+        echo "Error: Packer build failed for $distro_name; the existing template at VMID $vmid (if any) is untouched." >&2
+        run_proxmox_sh aux "--discard-temp=$vmid" || echo "Warning: could not remove temporary VMID $temp_vmid; it is removed automatically by the next run." >&2
+        return 1
+    fi
+
+    if ! run_proxmox_sh aux "--promote-from=$temp_vmid" "--promote-to=$vmid"; then
+        echo "Error: could not move the Packer template for $distro_name into VMID $vmid (see the message above)." >&2
+        return 1
+    fi
+
+    # The base template was only an input for this build.
+    destroy_intermediate "$base_vmid"
 }
 
 # Detect the distribution of the runner
@@ -1217,7 +1421,8 @@ if [ "$PROXMOX_IS_REMOTE" = true ]; then
         exit 1
     fi
     echo "Connected to Proxmox ('qm' found)."
-    if pve_ssh "command -v pvesm >/dev/null 2>&1 && ! pvesm status --storage $PROXMOX_STORAGE >/dev/null 2>&1"; then
+    printf -v _q_storage '%q' "$PROXMOX_STORAGE"
+    if pve_ssh "command -v pvesm >/dev/null 2>&1 && ! pvesm status --storage $_q_storage >/dev/null 2>&1"; then
         echo "Warning: storage pool '$PROXMOX_STORAGE' was not found on the Proxmox host; the build may fail." >&2
     fi
 else
@@ -1320,51 +1525,19 @@ if [ "$PROXMOX_IS_REMOTE" = true ]; then
     else
         echo "Starting build using password authentication"
     fi
-
-    # Put proxmox.sh into a unique working directory on the host and run it there. From a
-    # clone we scp our (possibly locally edited) copy; when bootstrapped we have the host
-    # curl it straight from PACT_BASE_URL (it already needs outbound HTTPS for the images).
-    pve_ssh mkdir -p "./$WORK_DIR_NAME"
-    if [ "$RUNNING_FROM_CLONE" = true ]; then
-        pve_scp "$SCRIPT_DIR/proxmox.sh" "./$WORK_DIR_NAME"
-        remote_fetch=":"
-    else
-        remote_fetch="curl -fsSL $PACT_BASE_URL/Scripts/proxmox.sh -o ./$WORK_DIR_NAME/proxmox.sh"
-    fi
-    # shellcheck disable=SC2087  # heredoc is expanded locally on purpose to inject the fetch + build args
-    pve_ssh << EOF
-        $remote_fetch
-        chmod +x ./$WORK_DIR_NAME/proxmox.sh
-        PACT_CI_USER_B64='$CI_USER_B64' PACT_CI_PASSWORD_B64='$CI_PASSWORD_B64' PACT_CI_SSHKEYS_B64='$CI_SSHKEYS_B64' ./$WORK_DIR_NAME/proxmox.sh ${PROXMOX_SCRIPT_ARGS[*]}
-        proxmox_rc=\$?
-        rm -rf ./$WORK_DIR_NAME
-        exit \$proxmox_rc
-EOF
-    proxmox_exit=$?
-    if [ "$proxmox_exit" -ne 0 ]; then
-        echo "Error: template creation on the Proxmox host failed (exit $proxmox_exit). Aborting." >&2
-        exit 1
-    fi
 else
-    # Run proxmox.sh locally
     echo "Running proxmox.sh locally..."
+fi
 
-    # Create unique local working directory and run
-    mkdir -p "./$WORK_DIR_NAME"
-    cp "$SCRIPT_DIR/proxmox.sh" "./$WORK_DIR_NAME/"
-    chmod +x "./$WORK_DIR_NAME/proxmox.sh"
-
-    PACT_CI_USER_B64="$CI_USER_B64" PACT_CI_PASSWORD_B64="$CI_PASSWORD_B64" PACT_CI_SSHKEYS_B64="$CI_SSHKEYS_B64" \
-        "./$WORK_DIR_NAME/proxmox.sh" "${PROXMOX_SCRIPT_ARGS[@]}"
-    proxmox_exit=$?
-
-    # Cleanup working directory
-    rm -rf "./$WORK_DIR_NAME"
-
-    if [ "$proxmox_exit" -ne 0 ]; then
+run_proxmox_sh build "${PROXMOX_SCRIPT_ARGS[@]}"
+proxmox_exit=$?
+if [ "$proxmox_exit" -ne 0 ]; then
+    if [ "$PROXMOX_IS_REMOTE" = true ]; then
+        echo "Error: template creation on the Proxmox host failed (exit $proxmox_exit). Aborting." >&2
+    else
         echo "Error: template creation failed (exit $proxmox_exit). Aborting." >&2
-        exit 1
     fi
+    exit 1
 fi
 
 # Run Packer if enabled
@@ -1376,31 +1549,6 @@ if [ "$RUN_PACKER" = true ]; then
     fi
 else
     echo "Packer builds skipped"
-fi
-
-# Cleanup intermediate build VMs if Packer was run
-if [ "$RUN_PACKER" = true ]; then
-    echo "Cleaning up intermediate build VMs..."
-
-    # The intermediate build VMs are at the base VMID offsets from the distro metadata
-    # After Packer creates customized versions at offset+100, we no longer need these
-    for distro_id in "${DISTRO_IDS[@]}"; do
-        # Check if this distro was selected
-        if [[ " $SELECTED_DISTROS " != *" $distro_id "* ]]; then
-            continue
-        fi
-
-        offset="${DISTRO_OFFSET[$distro_id]}"
-        vmid=$((VMID_BASE + offset))
-        echo "  Destroying intermediate VMID $vmid..."
-
-        # If remote, execute qm destroy on the remote host
-        if [ "$PROXMOX_IS_REMOTE" = true ]; then
-            pve_ssh qm destroy "$vmid" 2>/dev/null || true
-        else
-            qm destroy "$vmid" 2>/dev/null || true
-        fi
-    done
 fi
 
 echo ""

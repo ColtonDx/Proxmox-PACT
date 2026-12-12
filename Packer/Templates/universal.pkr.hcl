@@ -46,6 +46,12 @@ variable "proxmox_api_token_secret" {
   description = "Proxmox API token secret"
 }
 
+variable "proxmox_insecure_skip_tls_verify" {
+  type        = bool
+  default     = true
+  description = "Skip TLS verification of the Proxmox API certificate. Defaults to true because Proxmox ships a self-signed certificate; set to false once the API has a trusted certificate (build.sh --packer-verify-tls)."
+}
+
 variable "proxmox_target_node" {
   type        = string
   sensitive   = true
@@ -123,7 +129,7 @@ source "proxmox-clone" "vm" {
   proxmox_url              = "${var.proxmox_api_url}"
   username                 = "${var.proxmox_api_token_id}"
   token                    = "${var.proxmox_api_token_secret}"
-  insecure_skip_tls_verify = true
+  insecure_skip_tls_verify = var.proxmox_insecure_skip_tls_verify
 
   # VM General Settings
   node                 = "${var.proxmox_target_node}"

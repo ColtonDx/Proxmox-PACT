@@ -94,9 +94,11 @@ interactively.
 ## Rebuild / preview
 
 ```bash
-# Destroy the target VMIDs first, then rebuild (destructive)
-./Scripts/build.sh --proxmox-host=pve.local --proxmox-ssh-user=root \
-  --proxmox-ssh-password="password" --build-distros=all --rebuild-templates
+# Replace existing templates (destructive once the new ones are built; a failed build
+# leaves the old template untouched). The password comes from the environment so it
+# stays out of shell history.
+PACT_PROXMOX_SSH_PASSWORD="password" ./Scripts/build.sh --proxmox-host=pve.local \
+  --proxmox-ssh-user=root --build-distros=all --rebuild-templates
 
 # Dry run: print the plan (targets + VMIDs) and exit, no host or creds needed
 ./Scripts/build.sh --build-distros=all --run-packer --dry-run
