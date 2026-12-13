@@ -82,16 +82,20 @@ jobs:
       - name: Install QEMU, cloud-init tools and virt-customize
         run: |
           sudo apt-get update -qq
-          # isc-dhcp-client: the libguestfs appliance is assembled from host packages, and
-          # Ubuntu's appliance package list brings up its network with dhclient from this
-          # package, which the runner image does not install. Without it the appliance's
-          # eth0 stays down, it has no resolv.conf, and virt-customize --install fails with
-          # "Temporary failure resolving".
-          sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils libguestfs-tools isc-dhcp-client
+          # passt: libguestfs gives the appliance its network through passt when it is
+          # installed and falls back to QEMU's built-in user networking (slirp) otherwise.
+          # On the ubuntu-26.04 runner (libguestfs 1.58, QEMU 10.2) the slirp path left the
+          # appliance's dhcpcd without a DHCP lease (only an IPv4 link-local address, no
+          # gateway, no resolver), so package installs could not resolve names; passt
+          # serves the appliance's DHCP and DNS itself.
+          # isc-dhcp-client: on Ubuntu 24.04 (libguestfs 1.52) the appliance brings its
+          # network up with dhclient from this package, which runner images do not install.
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils libguestfs-tools passt isc-dhcp-client
           # libguestfs builds its appliance from the host kernel, which Ubuntu keeps
           # readable by root only; virt-customize runs as the runner user.
           sudo chmod 0644 /boot/vmlinuz-*
-          dpkg-query -W -f '${Package} ${Version}\n' 'libguestfs0*' supermin qemu-system-x86 isc-dhcp-client 'passt' 2> /dev/null || true
+          dpkg-query -W -f '${Package} ${Version}\n' 'libguestfs0*' supermin qemu-system-x86 passt dhcpcd-base isc-dhcp-client 2> /dev/null || true
+          command -v passt
       - name: Use the upstream DNS servers on the runner
         # The appliance's user-mode network forwards its DNS queries to the host's resolvers.
         # Use the servers systemd-resolved itself uses rather than its 127.0.0.53 stub.
