@@ -13,3 +13,7 @@ pact_build_*/
 # accepts any path, so guard against a private key being committed from the repo root.
 pact-*
 *.ppk
+
+# The shared PACT scripts match the pact-* key pattern above but are source files.
+!Scripts/pact-common.sh
+!Scripts/pact-remote.sh

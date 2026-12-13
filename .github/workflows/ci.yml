@@ -23,6 +23,8 @@ jobs:
         run: shellcheck Scripts/*.sh .github/scripts/*.sh
       - name: Answerfile loader tests
         run: .github/scripts/answerfile-test.sh
+      - name: Template lifecycle and transport tests (stubbed qm/ssh/packer)
+        run: .github/scripts/proxmox-lifecycle-test.sh
 
   packer:
     name: Packer (fmt + validate)

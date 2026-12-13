@@ -275,7 +275,7 @@ penguin_help_text() {
             echo "The default login name created on first boot. Leave it blank to keep the name the distro ships with - debian for Debian, ubuntu for Ubuntu, fedora for Fedora. Set it if you would rather every VM you clone have the same account name, for example your own username or an automation account your Ansible playbooks expect."
             ;;
         cloudinit_password)
-            echo "A default password for that account. Be aware: Proxmox stores this in the VM's config in plaintext, so anyone who can run 'qm config' on the host can read it. An SSH key is the safer choice and you can leave this blank entirely. A password is mainly useful if you need console access to a VM that has no network yet."
+            echo "A default password for that account. Be aware: PACT hashes it before sending it and Proxmox stores only that hash in the VM's config, but anyone who can run 'qm config' on the host can try to crack it. An SSH key is the safer choice and you can leave this blank entirely. A password is mainly useful if you need console access to a VM that has no network yet."
             ;;
         cloudinit_sshkey_menu)
             echo "Your SSH public key gets installed for the default user, so you can log in without a password - the recommended way to reach your VMs. Option 1 creates a brand new ed25519 key pair for you, which is the easiest start if you do not already have one. Option 2 reads a file, and is the one to use for multiple keys - point it at ~/.ssh/authorized_keys or a single ~/.ssh/id_ed25519.pub. Option 3 lets you paste one key directly. Option 4 skips the key entirely, leaving you to set it per-VM from the Proxmox UI."
@@ -317,7 +317,7 @@ penguin_help_text() {
             echo "The Proxmox storage pool that holds the template disks. The default local-lvm exists on a standard single-node install. If you use ZFS, Ceph, or a NAS, name that pool instead - local-zfs, ceph-vm, and so on. Whatever you pick has to allow disk images, and 'pvesm status' on the host lists the pools you have."
             ;;
         rebuild)
-            echo "This decides what happens when a VMID you are about to build is already taken. Answer Yes and PACT deletes the existing VM or template at that ID first, then builds fresh - this destroys whatever is there, so be certain those IDs hold old templates and not VMs you care about. Answer No and the build stops on a conflict instead, which is the safe choice."
+            echo "This decides what happens when a VMID you are about to build is already taken. Answer Yes and PACT builds the replacement first (at a temporary ID) and only then removes the existing VM or template at that ID and moves the new one in, so a failed build leaves the old template alone. The old one is still destroyed once the replacement is ready, so be certain those IDs hold old templates and not VMs you care about. Answer No and the build stops on a conflict instead, which is the safe choice."
             ;;
         token_id)
             echo "Packer talks to the Proxmox API rather than using SSH, so it needs an API token. The ID looks like root@pam!packer - the user, then an exclamation mark, then the token name. You create it in the Proxmox UI under Datacenter, Permissions, API Tokens. Give it privileges on the storage and VMs, and uncheck Privilege Separation unless you plan to assign permissions to the token yourself."
