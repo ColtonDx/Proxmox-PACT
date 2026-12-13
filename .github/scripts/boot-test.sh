@@ -85,8 +85,31 @@ endstep
 # pact_customize_image (Scripts/pact-common.sh) is the function proxmox.sh runs on every
 # image before it becomes a template. The runner-specific libguestfs setup (backend, kernel
 # permissions, DNS) is done by the workflow.
+# PACT_BOOT_TEST_DIAG=1 (set by the workflow): show, from inside a virt-customize run, the
+# network the libguestfs appliance gives package installs. Runs on a throw-away overlay,
+# so the image itself is untouched.
+appliance_network_diag() {
+    local overlay="$WORK_DIR/diag.qcow2"
+    echo "virt-customize: $(virt-customize --version 2>&1)"
+    echo "LIBGUESTFS_BACKEND=${LIBGUESTFS_BACKEND:-<unset>}"
+    qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$overlay" || return 1
+    virt-customize -q -a "$overlay" --run-command '{
+        echo "== /etc/resolv.conf"; ls -l /etc/resolv.conf; cat /etc/resolv.conf
+        echo "== addresses"; ip -4 addr 2> /dev/null || cat /proc/net/dev
+        echo "== routes"; ip route 2> /dev/null || cat /proc/net/route
+        echo "== getent hosts archive.ubuntu.com"; getent hosts archive.ubuntu.com || echo "(no answer)"
+    } > /root/pact-diag.txt 2>&1' || return 1
+    virt-cat -a "$overlay" /root/pact-diag.txt
+    rm -f "$overlay"
+}
+
 step "pact_customize_image: virt-customize --install $PACT_IMAGE_PACKAGES"
 command -v virt-customize > /dev/null || fail "virt-customize is not installed (libguestfs-tools)"
+if [ "${PACT_BOOT_TEST_DIAG:-}" = 1 ]; then
+    echo "--- appliance network diagnostic ---"
+    appliance_network_diag || echo "::warning title=Boot test ($distro)::the appliance network diagnostic did not run"
+    echo "--- end of diagnostic ---"
+fi
 pact_customize_image "$image" || fail "virt-customize could not install $PACT_IMAGE_PACKAGES into the image"
 endstep
 

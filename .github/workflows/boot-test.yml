@@ -82,16 +82,20 @@ jobs:
       - name: Install QEMU, cloud-init tools and virt-customize
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils libguestfs-tools
+          # isc-dhcp-client: the libguestfs appliance is assembled from host packages, and
+          # Ubuntu's appliance package list brings up its network with dhclient from this
+          # package, which the runner image does not install. Without it the appliance's
+          # eth0 stays down, it has no resolv.conf, and virt-customize --install fails with
+          # "Temporary failure resolving".
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils libguestfs-tools isc-dhcp-client
           # libguestfs builds its appliance from the host kernel, which Ubuntu keeps
           # readable by root only; virt-customize runs as the runner user.
           sudo chmod 0644 /boot/vmlinuz-*
-      - name: Give the libguestfs appliance a reachable DNS server
-        # virt-customize hands the host's /etc/resolv.conf to the appliance. On the runner
-        # that names systemd-resolved's stub (127.0.0.53), which only answers on the host
-        # itself, so package installs inside the appliance cannot resolve names. Point
-        # /etc/resolv.conf at the upstream servers systemd-resolved itself uses. Runner only;
-        # proxmox.sh on a Proxmox host is unaffected.
+          dpkg-query -W -f '${Package} ${Version}\n' 'libguestfs0*' supermin qemu-system-x86 isc-dhcp-client 'passt' 2> /dev/null || true
+      - name: Use the upstream DNS servers on the runner
+        # The appliance's user-mode network forwards its DNS queries to the host's resolvers.
+        # Use the servers systemd-resolved itself uses rather than its 127.0.0.53 stub.
+        # Runner only; proxmox.sh on a Proxmox host is unaffected.
         run: |
           echo "Before:"; grep -E '^(nameserver|search)' /etc/resolv.conf || true
           if [ -s /run/systemd/resolve/resolv.conf ]; then
@@ -113,6 +117,8 @@ jobs:
           WORK_DIR: ${{ runner.temp }}/boot-${{ matrix.distro }}
           # Run the appliance directly under QEMU (no libvirt daemon on the runner).
           LIBGUESTFS_BACKEND: direct
+          # Print what the appliance's network looks like before the install.
+          PACT_BOOT_TEST_DIAG: '1'
         run: .github/scripts/boot-test.sh "${{ matrix.distro }}"
       - name: Upload serial console log
         if: failure()
