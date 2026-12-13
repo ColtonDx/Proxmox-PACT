@@ -1,7 +1,12 @@
 name: Release
 
-# Every push to main (i.e. every merged PR) that passes CI becomes a dated
-# GitHub release: vYY.MM.DD, or vYY.MM.DD.N for further releases the same day.
+# Every push to main (i.e. every merged PR) becomes a dated GitHub release: vYY.MM.DD,
+# or vYY.MM.DD.N for further releases the same day. Nothing is published unless all of
+# these pass:
+#   checks - ci.yml: ShellCheck, the stubbed build-plan tests (build.sh -> proxmox.sh end
+#            to end, distro resolution, template lifecycle), Packer validate, Ansible lint
+#   boot   - boot-test.yml for the smoke set: virt-customize as proxmox.sh does, boot
+#            under QEMU/KVM, the Packer playbook, reboot
 # Assets:
 #   build.sh                        - build.sh pinned to this release (PACT_REF defaults to the tag)
 #   proxmox-pact-<tag>.tar.gz       - the full repository at this release
@@ -23,9 +28,15 @@ jobs:
     name: CI checks
     uses: ./.github/workflows/ci.yml
 
+  boot:
+    name: Boot test
+    uses: ./.github/workflows/boot-test.yml
+    with:
+      distro: smoke
+
   release:
     name: Package and publish release
-    needs: checks
+    needs: [checks, boot]
     runs-on: ubuntu-latest
     permissions:
       contents: write

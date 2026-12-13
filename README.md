@@ -314,12 +314,17 @@ Two more automated layers run without a Proxmox host:
 - **Image check** (`image-check.yml`, weekly and on changes to `Scripts/distros.list`):
   confirms every distro's image URL responds and its checksum file lists the image.
   Scheduled runs open an issue when an upstream file has moved or disappeared.
-- **Boot test** (`boot-test.yml`, on pull requests that touch the build files): boots the
-  cloud image under QEMU/KVM, runs `Ansible/Playbooks/image_customizations.yml` the way
-  Packer does, and checks the VM reboots cleanly. It covers the distros whose line in
-  `distros.list` changed plus a smoke set, or every released distro when shared files change.
+- **Boot test** (`boot-test.yml`, on pull requests that touch the build files): applies
+  the same `virt-customize` step `proxmox.sh` does to the cloud image, boots it under
+  QEMU/KVM, runs `Ansible/Playbooks/image_customizations.yml` the way Packer does, and
+  checks the VM reboots cleanly. It covers the distros whose line in `distros.list`
+  changed plus a smoke set, or every released distro when shared files change.
 
 Neither replaces `Scripts/test.sh`, the only test that builds real templates on Proxmox.
+
+A release is only published when the static checks, the stubbed build-plan tests
+(`build.sh` and `proxmox.sh` run end to end against fake `qm`/`ssh`/`packer`) and the boot
+test of the smoke set all pass.
 
 ## Documentation
 

@@ -661,7 +661,7 @@ create_template() {
     fi
 
     echo "Installing qemu-guest-agent into the image"
-    if ! virt-customize -a "$image" --install qemu-guest-agent,bash-completion > /dev/null; then
+    if ! virt-customize -a "$image" --install "$PACT_IMAGE_PACKAGES" > /dev/null; then
         echo "Error: virt-customize failed for $template_name" >&2
         return 1
     fi

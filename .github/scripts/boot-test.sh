@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Boots one distro's cloud image under QEMU/KVM, runs the Packer Ansible playbook against
-# it the way Packer does, and checks the result survives a reboot. No Proxmox involved.
+# Boots one distro's cloud image under QEMU/KVM after the same virt-customize step
+# Scripts/proxmox.sh applies, runs the Packer Ansible playbook against it the way Packer
+# does, and checks the result survives a reboot. No Proxmox involved.
 #
 # Usage: boot-test.sh <distro-id>
 # Env:   WORK_DIR   scratch directory (default: a new temp dir); serial.log lands here
 #        SSH_PORT   host port forwarded to the guest's SSH (default 2222)
+# Needs: qemu-system-x86, qemu-utils, cloud-image-utils, libguestfs-tools (virt-customize,
+#        with a readable host kernel), ansible-core, and a usable /dev/kvm.
 set -euo pipefail
 
 # shellcheck source=.github/scripts/distro-lib.sh
@@ -70,6 +73,16 @@ actual="$("${algo}sum" "$image" | awk '{print $1}')"
 echo "Checksum OK ($algo)"
 endstep
 
+# The same customisation proxmox.sh applies before the image becomes a template (the
+# package list is shared through Scripts/pact-common.sh), run on the verified image.
+step "virt-customize --install $PACT_IMAGE_PACKAGES (as proxmox.sh does)"
+command -v virt-customize > /dev/null || fail "virt-customize is not installed (libguestfs-tools)"
+[ -w /dev/kvm ] || fail "/dev/kvm is not available to this runner"
+export LIBGUESTFS_BACKEND="${LIBGUESTFS_BACKEND:-direct}"
+timeout 1200 virt-customize -a "$image" --install "$PACT_IMAGE_PACKAGES" \
+    || fail "virt-customize could not install $PACT_IMAGE_PACKAGES into the image"
+endstep
+
 step "Prepare overlay and cloud-init seed"
 qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$WORK_DIR/overlay.qcow2" 12G
 ssh-keygen -q -t ed25519 -N '' -f "$KEY"
@@ -107,11 +120,11 @@ step "Wait for cloud-init"
 cloud_init_wait 600 || fail "cloud-init did not finish successfully"
 endstep
 
-# Scripts/proxmox.sh installs qemu-guest-agent into each image with virt-customize before
-# Packer runs, so the base cloud images do not necessarily carry it. Do the same here.
-step "Install qemu-guest-agent (as proxmox.sh does)"
-guest 'if command -v apt-get >/dev/null; then sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-guest-agent; else sudo dnf install -y -q qemu-guest-agent; fi' \
-    || fail "could not install qemu-guest-agent"
+# Checked before the playbook runs, which could otherwise install them itself.
+step "Check the virt-customize packages are in the booted image"
+# shellcheck disable=SC2016
+guest 'export PATH=$PATH:/usr/sbin:/sbin; command -v qemu-ga >/dev/null && [ -e /usr/share/bash-completion/bash_completion ]' \
+    || fail "qemu-guest-agent or bash-completion is missing although virt-customize installed them"
 endstep
 
 step "Run Ansible/Playbooks/image_customizations.yml"
@@ -128,11 +141,11 @@ INV
 ) || fail "the customisation playbook failed"
 endstep
 
-# unzip/zip/curl/nano come from the playbook; qemu-guest-agent is what Packer's
-# qemu_agent = true needs (installed above).
+# unzip/zip/curl/nano come from the playbook; qemu-guest-agent (what Packer's
+# qemu_agent = true needs) and bash-completion from the virt-customize step above.
 check_guest() {
     # shellcheck disable=SC2016
-    guest 'export PATH=$PATH:/usr/sbin:/sbin; for c in unzip zip curl nano qemu-ga; do command -v "$c" >/dev/null || { echo "missing: $c"; exit 1; }; done'
+    guest 'export PATH=$PATH:/usr/sbin:/sbin; for c in unzip zip curl nano qemu-ga; do command -v "$c" >/dev/null || { echo "missing: $c"; exit 1; }; done; [ -e /usr/share/bash-completion/bash_completion ] || { echo "missing: bash-completion"; exit 1; }'
 }
 
 step "Assert customisations"

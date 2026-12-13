@@ -30,6 +30,11 @@ PACT_TAG="pact"
 PACT_TAG_RUN_PREFIX="pact-run-"
 PACT_TAG_INTERMEDIATE="pact-intermediate"
 
+# --- Image customisation ---------------------------------------------------------------
+# Packages proxmox.sh installs into every cloud image with virt-customize before it becomes
+# a template. The CI boot test (.github/scripts/boot-test.sh) applies the same step.
+PACT_IMAGE_PACKAGES="qemu-guest-agent,bash-completion"
+
 # --- Input patterns (used by build.sh and re-checked by proxmox.sh) -------------------
 PACT_RE_STORAGE='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
 PACT_RE_USER='^[A-Za-z_][A-Za-z0-9_.-]{0,31}$'
