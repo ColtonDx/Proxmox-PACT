@@ -85,10 +85,11 @@ endstep
 # pact_customize_image (Scripts/pact-common.sh) is the function proxmox.sh runs on every
 # image before it becomes a template. The runner-specific libguestfs setup (backend, kernel
 # permissions, DNS) is done by the workflow.
-# PACT_BOOT_TEST_DIAG=1 (set by the workflow): show the network the libguestfs appliance
-# gives package installs: which network backend libguestfs chose (passt or QEMU user
-# networking), what the appliance's DHCP client did while booting, and resolv.conf,
-# addresses, routes and a name lookup from inside a virt-customize command. Runs on a
+
+# PACT_BOOT_TEST_DIAG=1 (off by default; set it in the workflow when debugging) shows the
+# network the libguestfs appliance gives package installs: the backend libguestfs chose
+# (passt or QEMU user networking), the appliance's DHCP client log, and resolv.conf,
+# addresses, routes and a name lookup from inside a virt-customize command. It runs on a
 # throw-away overlay, so the image itself is untouched.
 appliance_network_diag() {
     local overlay="$WORK_DIR/diag.qcow2" log="$WORK_DIR/diag-verbose.log"
