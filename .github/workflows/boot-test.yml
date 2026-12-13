@@ -2,7 +2,8 @@ name: Boot test
 
 # Boots each selected cloud image under QEMU/KVM, applies the same Ansible playbook Packer
 # runs, and checks the guest survives a reboot. No Proxmox host is needed. By default a PR
-# gets the distros whose metadata row changed plus a smoke set (Debian, Ubuntu, Fedora);
+# gets the distros whose line in Scripts/distros.list changed plus a smoke set (Debian,
+# Ubuntu, Fedora);
 # changes to the shared build files test every released distro. The full build-on-Proxmox
 # test remains Scripts/test.sh.
 on:
@@ -11,12 +12,14 @@ on:
       - 'Ansible/**'
       - 'Packer/**'
       - 'Scripts/proxmox.sh'
+      - 'Scripts/pact-common.sh'
+      - 'Scripts/distros.list'
       - '.github/scripts/**'
       - '.github/workflows/boot-test.yml'
   workflow_dispatch:
     inputs:
       distro:
-        description: "Distro id, 'smoke' (default) or 'all'"
+        description: "'smoke' (default), 'all', a family, or distro ids"
         default: smoke
         required: false
 

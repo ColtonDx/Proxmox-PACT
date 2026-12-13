@@ -15,7 +15,7 @@
 #   --proxmox-storage=NAME      Storage pool name (default: local-lvm)
 #                               Also accepts: --storage=NAME (for backward compatibility)
 #   --build=LIST                Comma-separated list of distros to create
-#                               Options: all, debian, ubuntu, or individual names
+#                               Options: all, a family (debian, ubuntu, ...), or ids
 #                               Example: debian12,ubuntu2404,fedora44
 #   --rebuild-templates         Replace existing templates at the target VMIDs. The old
 #                               template is only removed once its replacement has been
@@ -33,19 +33,19 @@
 # (base64-encoded so arbitrary content survives the SSH command line intact).
 #
 # Distro Options:
-#   Individual: debian12, debian13, ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610, fedora44, fedora45
-#   Groups:     debian (all Debian versions), ubuntu (all Ubuntu versions), fedora (all Fedora versions)
-#   Special:    all (create every released distro)
+#   Every distro (id, VMID offset, family, image and checksum URLs) is defined in
+#   distros.list, which must sit next to this script (build.sh ships it along). --build
+#   takes ids, family names (debian, ubuntu, fedora: every released version), or "all"
+#   (every released distro); see pact_resolve_distros in pact-common.sh. An unknown name
+#   stops the run before anything is touched.
 #
-#   Pre-staged distros are wired up ahead of their upstream release. They are left out of
-#   "all" and of the family groups so a normal build never reaches for an image that is
-#   not published yet; name one explicitly (--build=<id>) to opt in. See
-#   STAGED_DISTRO_IDS below.
+#   Pre-staged distros (status "staged" in distros.list) are wired up ahead of their
+#   upstream release. They are left out of "all" and of the family groups so a normal
+#   build never reaches for an image that is not published yet; name one explicitly
+#   (--build=<id>) to opt in.
 #
-# VMIDs Assignment (with default VMID_BASE=800):
-#   debian12: 802,   debian13: 803
-#   ubuntu2204: 811, ubuntu2404: 812, ubuntu2604: 814, ubuntu2610: 815
-#   fedora44: 824,   fedora45: 825
+# VMIDs Assignment: VMID base + the distro's offset in distros.list
+#   (with the default VMID_BASE=800: debian12 -> 802, ubuntu2404 -> 812, fedora44 -> 824)
 #
 # If Packer is enabled (--run-packer), customized VMs get base+100 offset
 # Example: debian12 base template = 802, Packer customized = 902
@@ -84,8 +84,8 @@
 #
 ################################################################################
 
-# Shared constants (temporary VMID range, VMID cap, ownership tags, input patterns). It must
-# sit next to this script; build.sh ships both files together.
+# Shared constants (temporary VMID range, VMID cap, ownership tags, input patterns) and the
+# distro list. Both must sit next to this script; build.sh ships the three files together.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ ! -f "$SCRIPT_DIR/pact-common.sh" ]; then
     echo "Error: $SCRIPT_DIR/pact-common.sh not found (it must be next to proxmox.sh)." >&2
@@ -93,6 +93,7 @@ if [ ! -f "$SCRIPT_DIR/pact-common.sh" ]; then
 fi
 # shellcheck source=Scripts/pact-common.sh
 . "$SCRIPT_DIR/pact-common.sh"
+pact_load_distros "$SCRIPT_DIR/distros.list" || exit 1
 
 # Identifies this run in the tags of the VMs it creates. build.sh passes one id for the whole
 # run (build and Packer phases); a direct run makes its own.
@@ -106,57 +107,19 @@ PACT_PVE_DIR="${PACT_PVE_DIR:-/etc/pve}"
 DEFAULT_VMID_BASE=800
 DEFAULT_PROXMOX_STORAGE="local-lvm"
 
-# Define distro metadata: id|name|vmid_offset|filename|download_url|checksum_url|checksum_algo
-# The id field is used for filtering (debian12, ubuntu2404, etc.)
-#
-# checksum_url points at the checksum file the distro publishes alongside the image, and
-# checksum_algo selects the tool used to verify it (sha512 -> sha512sum, etc). Three
-# different layouts are in play and verify_image_checksum() handles all of them:
-#   Debian  SHA512SUMS  GNU coreutils : "<hash>  <name>"
-#   Ubuntu  SHA256SUMS  GNU, binary   : "<hash> *<name>"
-#   Fedora  *-CHECKSUM  BSD tagged    : "SHA256 (<name>) = <hash>"
-declare -a DISTRO_METADATA=(
-    "debian12|Debian-12|2|debian-12-template.qcow2|https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2|https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS|sha512"
-    "debian13|Debian-13|3|debian-13-template.qcow2|https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2|https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS|sha512"
-    "ubuntu2204|Ubuntu-2204|11|ubuntu-2204-template.img|https://cloud-images.ubuntu.com/releases/22.04/release/ubuntu-22.04-server-cloudimg-amd64.img|https://cloud-images.ubuntu.com/releases/22.04/release/SHA256SUMS|sha256"
-    "ubuntu2404|Ubuntu-2404|12|ubuntu-2404-template.img|https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img|https://cloud-images.ubuntu.com/releases/24.04/release/SHA256SUMS|sha256"
-    "ubuntu2604|Ubuntu-2604|14|ubuntu-2604-template.img|https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-amd64.img|https://cloud-images.ubuntu.com/releases/26.04/release/SHA256SUMS|sha256"
-    "ubuntu2610|Ubuntu-2610|15|ubuntu-2610-template.img|https://cloud-images.ubuntu.com/releases/stonking/release/ubuntu-26.10-server-cloudimg-amd64.img|https://cloud-images.ubuntu.com/releases/stonking/release/SHA256SUMS|sha256"
-    "fedora44|Fedora-44|24|fedora-44-template.qcow2|https://fedora.mirror.constant.com/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2|https://fedora.mirror.constant.com/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-44-1.7-x86_64-CHECKSUM|sha256"
-    "fedora45|Fedora-45|25|fedora-45-template.qcow2|https://fedora.mirror.constant.com/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2|https://fedora.mirror.constant.com/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-45-1.4-x86_64-CHECKSUM|sha256"
-)
-
-# List of known distro ids, derived from DISTRO_METADATA above (single source of truth).
-declare -a DISTRO_IDS=()
-for _entry in "${DISTRO_METADATA[@]}"; do
-    DISTRO_IDS+=("${_entry%%|*}")
+# Rendered into --help from distros.list: the family groups, and a pre-staged section only
+# while something is pre-staged.
+_group_usage=""
+for _family in "${PACT_DISTRO_FAMILIES[@]}"; do
+    _members="$(pact_family_members "$_family")"
+    [ -n "$_members" ] && _group_usage="${_group_usage}
+                        $(printf '%-8s' "$_family") - ${_members// /, }"
 done
-
-# Distros wired up ahead of their upstream release. Their metadata row above is complete
-# and correct, but the image it points at is not published yet, so they are excluded from
-# "all" and from family-group matches ("ubuntu"); naming one explicitly opts in.
-# build.sh and test.sh read this list from here, so it stays a single source of truth.
-# On release day, deleting the id from this list is the only functional change needed to
-# promote it; the docs that call it out by name (README, .env.local.sample,
-# examples/commands.md) want refreshing at the same time. Empty: nothing is pre-staged.
-declare -a STAGED_DISTRO_IDS=()
-
-# True when the given distro id is pre-staged (see STAGED_DISTRO_IDS above).
-is_staged() {
-    local candidate="$1" staged
-    for staged in "${STAGED_DISTRO_IDS[@]}"; do
-        [ "$staged" = "$candidate" ] && return 0
-    done
-    return 1
-}
-
-# Rendered into --help only when something is pre-staged, so the section disappears by
-# itself once every distro has been promoted.
 _staged_usage=""
-if [ "${#STAGED_DISTRO_IDS[@]}" -gt 0 ]; then
+if [ "${#PACT_STAGED_DISTRO_IDS[@]}" -gt 0 ]; then
     _staged_usage="
                       Pre-staged (not in 'all' or a group; name it to opt in):
-                        ${STAGED_DISTRO_IDS[*]}"
+                        ${PACT_STAGED_DISTRO_IDS[*]}"
 fi
 
 print_usage() {
@@ -167,11 +130,8 @@ Options:
     --vmid-base=NUM        Base VMID to use. Defaults to ${DEFAULT_VMID_BASE}.
     --proxmox-storage=NAME Storage pool to use. Defaults to ${DEFAULT_PROXMOX_STORAGE}.
     --build=LIST      Comma-separated list of distros to build. Special values:
-                        all      - build every released distro (default)
-                        debian   - debian12, debian13
-                        ubuntu   - ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610
-                        fedora   - fedora44, fedora45
-                      Individual names: ${DISTRO_IDS[*]}${_staged_usage}
+                        all      - build every released distro (default)${_group_usage}
+                      Individual names: ${PACT_DISTRO_IDS[*]}${_staged_usage}
     --rebuild-templates     Replace existing templates at the target VMIDs (destructive, but only
                       once the replacement has been built; a failed build leaves the old
                       template untouched). Without this flag, existing VMs are preserved.
@@ -288,49 +248,17 @@ if [ "$CUSTOMIZE_CLOUDINIT" = true ] && [ -n "$CLOUDINIT_PASSWORD" ]; then
     fi
 fi
 
-# Parse the build list into SELECTED_DISTROS. "all"/empty selects every released distro; a
-# group prefix (debian/ubuntu/fedora) selects its released members; otherwise an individual
-# id is matched. An exact id is the only way to select a pre-staged distro. Unknown items
-# are warned about and ignored.
-SELECTED_DISTROS=""
-if [ -z "${BUILD_DISTROS}" ] || [ "${BUILD_DISTROS}" = "all" ]; then
-    for id in "${DISTRO_IDS[@]}"; do
-        is_staged "$id" || SELECTED_DISTROS="${SELECTED_DISTROS} $id"
-    done
-else
-    for item in $(echo "$BUILD_DISTROS" | tr ',' ' '); do
-        matched=false
-        staged_only=false
-        for id in "${DISTRO_IDS[@]}"; do
-            if [ "$id" = "$item" ]; then
-                # An exact id opts in, pre-staged or not.
-                SELECTED_DISTROS="${SELECTED_DISTROS} $id"; matched=true
-            elif [[ "$id" == "$item"* ]]; then
-                # A group/prefix match never drags in a pre-staged distro.
-                if is_staged "$id"; then
-                    staged_only=true
-                else
-                    SELECTED_DISTROS="${SELECTED_DISTROS} $id"; matched=true
-                fi
-            fi
-        done
-        if [ "$matched" = false ]; then
-            if [ "$staged_only" = true ]; then
-                echo "Warning: '$item' only matches pre-staged distros (${STAGED_DISTRO_IDS[*]}) - name one explicitly to build it. Ignoring." >&2
-            else
-                echo "Warning: unknown build item '$item' - ignoring" >&2
-            fi
-        fi
-    done
+# Resolve the build list into SELECTED_DISTROS (space-separated ids). build.sh passes ids it
+# has already resolved; a direct run may also use "all", families or prefixes. Anything
+# unknown stops the run here, before any VM is touched (pact_resolve_distros).
+if ! SELECTED_DISTROS="$(pact_resolve_distros "$BUILD_DISTROS")"; then
+    exit 1
 fi
-
-# Remove duplicates and normalize spacing
-SELECTED_DISTROS="$(echo "$SELECTED_DISTROS" | tr ' ' '\n' | sort -u | tr '\n' ' ' | xargs)"
 
 # A pre-staged distro was asked for by name: build it, but say plainly that the image may
 # not exist yet, so a 404 here reads as "not released" rather than a broken script.
 for id in $SELECTED_DISTROS; do
-    if is_staged "$id"; then
+    if pact_is_staged "$id"; then
         echo "Warning: $id is pre-staged - its cloud image may not be published upstream yet, in which case the download below will fail." >&2
     fi
 done
@@ -791,20 +719,18 @@ manage_vmid_lifecycle() {
 # temporary VMIDs are free or reclaimable (finishing an interrupted promotion if needed),
 # existing VMIDs may be replaced, and templates about to be replaced have no linked clones.
 preflight_all() {
-    local distro_config distro_id distro_name offset vmid
-    for distro_config in "${DISTRO_METADATA[@]}"; do
-        IFS='|' read -r distro_id distro_name offset _ <<< "$distro_config"
+    local distro_id vmid
+    for distro_id in "${PACT_DISTRO_IDS[@]}"; do
         [[ " $SELECTED_DISTROS " == *" $distro_id "* ]] || continue
-        vmid=$((VMID_BASE + offset))
+        vmid=$((VMID_BASE + PACT_DISTRO_OFFSET[$distro_id]))
         reclaim_temp_slot "$vmid" base resume || return 1
         if [ "$RUN_PACKER" = true ]; then
             reclaim_temp_slot "$((vmid + 100))" packer resume || return 1
         fi
     done
-    for distro_config in "${DISTRO_METADATA[@]}"; do
-        IFS='|' read -r distro_id distro_name offset _ <<< "$distro_config"
+    for distro_id in "${PACT_DISTRO_IDS[@]}"; do
         [[ " $SELECTED_DISTROS " == *" $distro_id "* ]] || continue
-        vmid=$((VMID_BASE + offset))
+        vmid=$((VMID_BASE + PACT_DISTRO_OFFSET[$distro_id]))
         manage_vmid_lifecycle "$vmid" || return 1
         if check_vmid_exists "$vmid"; then
             check_no_linked_clones "$vmid" || return 1
@@ -943,15 +869,14 @@ if ! command -v virt-customize >/dev/null 2>&1; then
 fi
 
 # Process all selected distros
-for distro_config in "${DISTRO_METADATA[@]}"; do
-    IFS='|' read -r distro_id distro_name offset filename url checksum_url checksum_algo <<< "$distro_config"
-
+for distro_id in "${PACT_DISTRO_IDS[@]}"; do
     # Check if this distro was selected for building
     if [[ " $SELECTED_DISTROS " != *" $distro_id "* ]]; then
         continue
     fi
 
-    vmid=$((VMID_BASE + offset))
+    distro_name="${PACT_DISTRO_NAME[$distro_id]}"
+    vmid=$((VMID_BASE + PACT_DISTRO_OFFSET[$distro_id]))
     template_name="Template-${distro_name}"
 
     if [[ "$RESUMED_VMIDS" == *" $vmid "* ]]; then
@@ -961,7 +886,8 @@ for distro_config in "${DISTRO_METADATA[@]}"; do
 
     # Build the template (existing VMs are only replaced after the new one is built)
     echo "Creating base ${distro_name} Template"
-    if ! create_template "$vmid" "$template_name" "$filename" "$url" "$PROXMOX_STORAGE" "$checksum_url" "$checksum_algo"; then
+    if ! create_template "$vmid" "$template_name" "${PACT_DISTRO_FILE[$distro_id]}" "${PACT_DISTRO_URL[$distro_id]}" \
+            "$PROXMOX_STORAGE" "${PACT_DISTRO_SUM_URL[$distro_id]}" "${PACT_DISTRO_ALGO[$distro_id]}"; then
         echo "Error: failed to build ${distro_name} template (VMID $vmid). Aborting." >&2
         exit 1
     fi

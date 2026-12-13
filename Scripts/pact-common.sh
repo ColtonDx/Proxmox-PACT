@@ -9,6 +9,9 @@
 # two can never drift apart. Sourcing it has no side effects.
 ################################################################################
 
+# Directory this file lives in; distros.list is expected next to it.
+PACT_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # --- VMID layout ---------------------------------------------------------------------
 # Templates live at VMID_BASE + distro offset (+100 for the Packer template). While a
 # template is being replaced, the new one is built at a temporary VMID of
@@ -56,6 +59,156 @@ pact_normalise_distros() {
     d="$(printf '%s' "$d" | tr -s '[:space:],' ',')"
     d="${d#,}"
     printf '%s' "${d%,}"
+}
+
+# --- Distro list -----------------------------------------------------------------------
+# Every distro is defined once, in distros.list (see the comments at its top). It is read
+# as data here, never sourced. After pact_load_distros:
+#   PACT_DISTRO_IDS           every id, in file order
+#   PACT_RELEASED_DISTRO_IDS  the ids "all" selects (status released)
+#   PACT_STAGED_DISTRO_IDS    pre-staged ids (only built when named exactly)
+#   PACT_DISTRO_FAMILIES      family names, in order of first appearance
+#   PACT_DISTRO_NAME[id], PACT_DISTRO_OFFSET[id], PACT_DISTRO_FAMILY[id],
+#   PACT_DISTRO_STATUS[id], PACT_DISTRO_FILE[id], PACT_DISTRO_URL[id],
+#   PACT_DISTRO_SUM_URL[id], PACT_DISTRO_ALGO[id]
+
+# Load and validate the distro list: $1, else $PACT_DISTROS_FILE, else distros.list next to
+# this file. Returns 1 with a message naming the line on any malformed entry.
+pact_load_distros() {
+    local file="${1:-${PACT_DISTROS_FILE:-$PACT_COMMON_DIR/distros.list}}"
+    local line n=0 id name offset family status filename url sum_url algo extra known err
+    local re_url='^https://[A-Za-z0-9._~:/?#@!&+,=%-]+$'
+    declare -ga PACT_DISTRO_IDS=() PACT_RELEASED_DISTRO_IDS=() PACT_STAGED_DISTRO_IDS=() PACT_DISTRO_FAMILIES=()
+    declare -gA PACT_DISTRO_NAME=() PACT_DISTRO_OFFSET=() PACT_DISTRO_FAMILY=() PACT_DISTRO_STATUS=() \
+        PACT_DISTRO_FILE=() PACT_DISTRO_URL=() PACT_DISTRO_SUM_URL=() PACT_DISTRO_ALGO=()
+    local -A seen_offset=()
+    if [ ! -r "$file" ]; then
+        echo "Error: distro list $file not found (it must be next to pact-common.sh)." >&2
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        read -r id name offset family status filename url sum_url algo extra <<< "$line"
+        err=""
+        if [ -z "$algo" ] || [ -n "$extra" ]; then
+            err="expected 9 fields (id name offset family status filename image_url sum_url algo)"
+        elif ! [[ "$id" =~ ^[a-z][a-z0-9]*$ ]] || [ "$id" = all ]; then
+            err="invalid id '$id' (lower-case letters and digits, not 'all')"
+        elif [ -n "${PACT_DISTRO_NAME[$id]+x}" ]; then
+            err="duplicate id '$id'"
+        elif ! [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,40}$ ]]; then
+            err="invalid name '$name' (letters, digits, '.', '-')"
+        elif ! [[ "$offset" =~ ^[0-9]{1,2}$ ]]; then
+            err="offset '$offset' must be a number from 0 to 99"
+        elif [ -n "${seen_offset[$((10#$offset))]+x}" ]; then
+            err="offset $offset is already used by ${seen_offset[$((10#$offset))]}"
+        elif ! [[ "$family" =~ ^[a-z][a-z0-9]*$ ]] || [ "$family" = all ]; then
+            err="invalid family '$family'"
+        elif [ "$status" != released ] && [ "$status" != staged ]; then
+            err="status '$status' must be released or staged"
+        elif ! [[ "$filename" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            err="invalid filename '$filename'"
+        elif ! [[ "$url" =~ $re_url ]]; then
+            err="image_url '$url' is not a plain https URL"
+        elif ! [[ "$sum_url" =~ $re_url ]]; then
+            err="sum_url '$sum_url' is not a plain https URL"
+        elif [ "$algo" != sha256 ] && [ "$algo" != sha512 ]; then
+            err="algo '$algo' must be sha256 or sha512"
+        fi
+        if [ -n "$err" ]; then
+            echo "Error: $file line $n: $err" >&2
+            return 1
+        fi
+        offset=$((10#$offset))
+        seen_offset[$offset]="$id"
+        PACT_DISTRO_IDS+=("$id")
+        PACT_DISTRO_NAME[$id]="$name"
+        PACT_DISTRO_OFFSET[$id]="$offset"
+        PACT_DISTRO_FAMILY[$id]="$family"
+        PACT_DISTRO_STATUS[$id]="$status"
+        PACT_DISTRO_FILE[$id]="$filename"
+        PACT_DISTRO_URL[$id]="$url"
+        PACT_DISTRO_SUM_URL[$id]="$sum_url"
+        PACT_DISTRO_ALGO[$id]="$algo"
+        if [ "$status" = staged ]; then PACT_STAGED_DISTRO_IDS+=("$id"); else PACT_RELEASED_DISTRO_IDS+=("$id"); fi
+        [[ " ${PACT_DISTRO_FAMILIES[*]} " == *" $family "* ]] || PACT_DISTRO_FAMILIES+=("$family")
+    done < "$file"
+    if [ "${#PACT_DISTRO_IDS[@]}" -eq 0 ]; then
+        echo "Error: $file defines no distros." >&2
+        return 1
+    fi
+    # A family name that is also an id would make a selection ambiguous.
+    for known in "${PACT_DISTRO_FAMILIES[@]}"; do
+        if [ -n "${PACT_DISTRO_NAME[$known]+x}" ]; then
+            echo "Error: $file: '$known' is both a family and a distro id." >&2
+            return 1
+        fi
+    done
+}
+
+# True when distro id $1 is pre-staged.
+pact_is_staged() {
+    [ "${PACT_DISTRO_STATUS[$1]:-}" = staged ]
+}
+
+# Released members of family $1, space-separated, in file order.
+pact_family_members() {
+    local id members=()
+    for id in "${PACT_RELEASED_DISTRO_IDS[@]}"; do
+        [ "${PACT_DISTRO_FAMILY[$id]}" = "$1" ] && members+=("$id")
+    done
+    echo "${members[*]}"
+}
+
+# Resolve a distro selection into the ids it names (needs pact_load_distros first).
+# Accepts ids, family names, "all", and any id prefix ("ubuntu24"), separated by commas
+# and/or whitespace in any case ("Debian12, ubuntu2404"). "all", families and prefixes
+# select released distros only; a pre-staged distro is selected by its exact id alone.
+# Empty or "all" prints every released id in file order; anything else prints the
+# de-duplicated ids sorted by name. Unknown items, or items that match only pre-staged
+# distros, print an error and return 1.
+pact_resolve_distros() {
+    local norm token id matched staged_only
+    local -a tokens=() picked=() bad=() staged=()
+    norm="$(pact_normalise_distros "$1")"
+    if [ -z "$norm" ] || [ "$norm" = all ]; then
+        echo "${PACT_RELEASED_DISTRO_IDS[*]}"
+        return 0
+    fi
+    IFS=',' read -r -a tokens <<< "$norm"
+    for token in "${tokens[@]}"; do
+        if [ "$token" = all ]; then
+            picked+=("${PACT_RELEASED_DISTRO_IDS[@]}")
+            continue
+        fi
+        matched=false staged_only=false
+        for id in "${PACT_DISTRO_IDS[@]}"; do
+            if [ "$id" = "$token" ]; then
+                picked+=("$id"); matched=true
+            elif [ "${PACT_DISTRO_FAMILY[$id]}" = "$token" ] || [[ "$id" == "$token"* ]]; then
+                if pact_is_staged "$id"; then
+                    staged_only=true
+                else
+                    picked+=("$id"); matched=true
+                fi
+            fi
+        done
+        if [ "$matched" = false ]; then
+            if [ "$staged_only" = true ]; then staged+=("$token"); else bad+=("$token"); fi
+        fi
+    done
+    if [ "${#bad[@]}" -gt 0 ]; then
+        echo "Error: unknown distro(s): ${bad[*]}" >&2
+        echo "Valid: all, a family (${PACT_DISTRO_FAMILIES[*]}), or one of: ${PACT_DISTRO_IDS[*]}" >&2
+        return 1
+    fi
+    if [ "${#staged[@]}" -gt 0 ]; then
+        echo "Error: ${staged[*]} matches only pre-staged distros - name one explicitly to build it." >&2
+        echo "Pre-staged: ${PACT_STAGED_DISTRO_IDS[*]}" >&2
+        return 1
+    fi
+    printf '%s\n' "${picked[@]}" | sort -u | tr '\n' ' ' | xargs
 }
 
 # POSIX-safe single-quoting of one word, so any remote shell parses it back to exactly $1.

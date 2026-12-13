@@ -7,13 +7,15 @@
 #        SSH_PORT   host port forwarded to the guest's SSH (default 2222)
 set -euo pipefail
 
-# shellcheck source=/dev/null
+# shellcheck source=.github/scripts/distro-lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/distro-lib.sh"
 
 distro="${1:?usage: boot-test.sh <distro-id>}"
 load_distro_metadata
-entry="$(metadata_for "$distro")" || { echo "Unknown distro: $distro" >&2; exit 2; }
-IFS='|' read -r _id _name _offset _filename url sum_url algo <<<"$entry"
+[ -n "${PACT_DISTRO_NAME[$distro]+x}" ] || { echo "Unknown distro: $distro" >&2; exit 2; }
+url="${PACT_DISTRO_URL[$distro]}"
+sum_url="${PACT_DISTRO_SUM_URL[$distro]}"
+algo="${PACT_DISTRO_ALGO[$distro]}"
 remote_name="${url##*/}"
 
 WORK_DIR="${WORK_DIR:-$(mktemp -d)}"

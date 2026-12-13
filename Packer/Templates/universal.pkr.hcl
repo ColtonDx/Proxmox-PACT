@@ -2,10 +2,7 @@
 # Universal Proxmox VM Customization Template
 #
 # This Packer template can build images for multiple distributions by passing
-# the 'distro' variable. Supported distros:
-#   - debian12, debian13
-#   - ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610
-#   - fedora44, fedora45
+# the 'distro' variable: any id from Scripts/distros.list.
 #
 # Usage:
 #   packer build -var "distro=debian12" -var-file=vars.json universal.pkr.hcl
@@ -81,7 +78,7 @@ variable "clone_vm_id" {
 
 variable "distro" {
   type        = string
-  description = "Distribution to build (debian12, debian13, ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610, fedora44, fedora45)"
+  description = "Distribution to build: an id from Scripts/distros.list"
 }
 
 variable "ansible_playbook" {
@@ -96,7 +93,8 @@ variable "ansible_varfile" {
   description = "Path to Ansible variables file for playbook"
 }
 
-# Locals for distro-specific configuration
+# Locals for distro-specific configuration. One entry per id in Scripts/distros.list, with
+# vm_name = "PACT-<name column>"; .github/scripts/distro-test.sh fails CI if they differ.
 locals {
   distro_config = {
     debian12 = {

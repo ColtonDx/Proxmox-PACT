@@ -1,6 +1,6 @@
 name: Image check
 
-# Verifies that every distro in Scripts/proxmox.sh still has a reachable image URL and a
+# Verifies that every distro in Scripts/distros.list still has a reachable image URL and a
 # checksum file listing that image, so a moved or retired upstream file is noticed within
 # a week rather than at the next template build. Only the checksum files are downloaded.
 # Scheduled/manual runs file (or update) a GitHub issue on failure; pull requests only fail.
@@ -10,7 +10,8 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - 'Scripts/proxmox.sh'
+      - 'Scripts/distros.list'
+      - 'Scripts/pact-common.sh'
       - '.github/scripts/**'
       - '.github/workflows/image-check.yml'
 

@@ -296,7 +296,7 @@ penguin_help_text() {
             echo "Packer plus Ansible take the plain templates you just built and customize them - installing packages, applying settings, and generalizing the image. It leaves the plain templates alone and produces a second set at VMID plus 100, so Debian 12 at 802 gains a customized twin at 902. It needs a Proxmox API token and adds real time to the build. Answer No for plain templates, which is all you need if you configure VMs after cloning."
             ;;
         vmid_base)
-            echo "Every VM in Proxmox has a numeric ID, and PACT assigns them by adding a fixed offset to this base. With the default base of 800 you get Debian 12 at 802 and Ubuntu 24.04 at 811. Change it if 800-830 is already occupied on your cluster - pick a free block, for example 700 or 900. It must be a plain number and needs enough room above it for every distro you selected."
+            echo "Every VM in Proxmox has a numeric ID, and PACT assigns them by adding a fixed offset to this base. With the default base of 800 you get Debian 12 at 802 and Ubuntu 24.04 at 812. Change it if 800-830 is already occupied on your cluster - pick a free block, for example 700 or 900. It must be a plain number and needs enough room above it for every distro you selected."
             ;;
         remote)
             echo "This asks where the templates get built. If you are running this script on your laptop or workstation, the Proxmox server is remote and PACT connects over SSH to do the work. If you are already sitting on the Proxmox host itself - a shell on the node - then it is local and no SSH is needed. PACT checks for Proxmox on this machine and defaults accordingly, so the offered default is usually right."

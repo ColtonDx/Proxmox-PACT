@@ -21,6 +21,8 @@ jobs:
       - name: Run ShellCheck
         # shellcheck is preinstalled on GitHub-hosted runners and reads .shellcheckrc
         run: shellcheck Scripts/*.sh .github/scripts/*.sh
+      - name: Distro list, resolution and copies (README, Packer map)
+        run: .github/scripts/distro-test.sh
       - name: Answerfile loader tests
         run: .github/scripts/answerfile-test.sh
       - name: Template lifecycle and transport tests (stubbed qm/ssh/packer)
@@ -44,9 +46,10 @@ jobs:
       - name: packer validate (every distro)
         run: |
           set -euo pipefail
-          # Derive the distro list from proxmox.sh so new distros are covered automatically.
-          distros=$(grep -oE '^[[:space:]]*"[a-z0-9]+\|' Scripts/proxmox.sh | tr -d ' "|')
-          for d in $distros; do
+          # Every id in Scripts/distros.list, so new distros are covered automatically.
+          . Scripts/pact-common.sh
+          pact_load_distros
+          for d in "${PACT_DISTRO_IDS[@]}"; do
             echo "::group::validate $d"
             packer validate \
               -var "distro=$d" \
