@@ -62,6 +62,38 @@ jobs:
           echo "distros=$distros" >> "$GITHUB_OUTPUT"
           echo "Selected: $distros" >> "$GITHUB_STEP_SUMMARY"
 
+  # TEMPORARY experiment: tries the appliance network under several host settings on
+  # debian13 and prints which one gets a DHCP lease and resolves names. Informational
+  # only (never fails the run); not run when the release workflow calls this one.
+  net-probe:
+    name: Appliance network probe (temporary)
+    if: github.workflow == 'Boot test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install libguestfs and passt
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils libguestfs-tools passt isc-dhcp-client
+          sudo chmod 0644 /boot/vmlinuz-*
+          dpkg-query -W -f '${Package} ${Version}\n' 'libguestfs0*' guestfs-tools supermin qemu-system-x86 passt dhcpcd-base isc-dhcp-client apparmor 2> /dev/null || true
+          if [ -s /run/systemd/resolve/resolv.conf ]; then
+            sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+          fi
+      - name: Probe the appliance network
+        env:
+          WORK_DIR: ${{ runner.temp }}/net-probe
+          LIBGUESTFS_BACKEND: direct
+        run: .github/scripts/appliance-net-probe.sh debian13
+
   boot:
     name: Boot ${{ matrix.distro }}
     needs: select
