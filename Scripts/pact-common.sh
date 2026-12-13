@@ -30,10 +30,30 @@ PACT_TAG="pact"
 PACT_TAG_RUN_PREFIX="pact-run-"
 PACT_TAG_INTERMEDIATE="pact-intermediate"
 
-# --- Image customisation ---------------------------------------------------------------
-# Packages proxmox.sh installs into every cloud image with virt-customize before it becomes
-# a template. The CI boot test (.github/scripts/boot-test.sh) applies the same step.
+# --- Image download and customisation --------------------------------------------------
+# Packages installed into every cloud image before it becomes a template.
 PACT_IMAGE_PACKAGES="qemu-guest-agent,bash-completion"
+
+# Install PACT_IMAGE_PACKAGES into the image file $1 with virt-customize. proxmox.sh runs
+# this on every downloaded, verified image; the CI boot test (.github/scripts/boot-test.sh)
+# calls this same function. virt-customize's output goes to the caller's stdout/stderr.
+pact_customize_image() {
+    virt-customize -a "$1" --install "$PACT_IMAGE_PACKAGES"
+}
+
+# How often a download whose checksum does not match is tried in total, and the seconds
+# between tries (PACT_CHECKSUM_ATTEMPTS / PACT_CHECKSUM_RETRY_DELAY override; the tests
+# use them). A mismatch on the last try fails the build: there is no bypass here.
+pact_checksum_attempts() {
+    local n="${PACT_CHECKSUM_ATTEMPTS:-3}"
+    [[ "$n" =~ ^[1-9][0-9]?$ ]] || n=3
+    echo "$n"
+}
+pact_checksum_retry_delay() {
+    local n="${PACT_CHECKSUM_RETRY_DELAY:-30}"
+    [[ "$n" =~ ^[0-9]{1,4}$ ]] || n=30
+    echo "$n"
+}
 
 # --- Input patterns (used by build.sh and re-checked by proxmox.sh) -------------------
 PACT_RE_STORAGE='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
@@ -143,12 +163,29 @@ pact_load_distros() {
         echo "Error: $file defines no distros." >&2
         return 1
     fi
-    # A family name that is also an id would make a selection ambiguous.
-    for known in "${PACT_DISTRO_FAMILIES[@]}"; do
-        if [ -n "${PACT_DISTRO_NAME[$known]+x}" ]; then
+    # Names that overlap would make a selection ambiguous: an id must not equal or be a
+    # prefix of another id or of a family, and no family may be a prefix of another
+    # family. A family that is a prefix of its ids ("debian" -> "debian12") is expected.
+    local other
+    for known in "${PACT_DISTRO_IDS[@]}"; do
+        if [[ " ${PACT_DISTRO_FAMILIES[*]} " == *" $known "* ]]; then
             echo "Error: $file: '$known' is both a family and a distro id." >&2
             return 1
         fi
+        for other in "${PACT_DISTRO_IDS[@]}" "${PACT_DISTRO_FAMILIES[@]}"; do
+            if [ "$other" != "$known" ] && [[ "$other" == "$known"* ]]; then
+                echo "Error: $file: distro id '$known' is a prefix of '$other'." >&2
+                return 1
+            fi
+        done
+    done
+    for known in "${PACT_DISTRO_FAMILIES[@]}"; do
+        for other in "${PACT_DISTRO_FAMILIES[@]}"; do
+            if [ "$other" != "$known" ] && [[ "$other" == "$known"* ]]; then
+                echo "Error: $file: family '$known' is a prefix of family '$other'." >&2
+                return 1
+            fi
+        done
     done
 }
 
@@ -167,40 +204,45 @@ pact_family_members() {
 }
 
 # Resolve a distro selection into the ids it names (needs pact_load_distros first).
-# Accepts ids, family names, "all", and any id prefix ("ubuntu24"), separated by commas
-# and/or whitespace in any case ("Debian12, ubuntu2404"). "all", families and prefixes
-# select released distros only; a pre-staged distro is selected by its exact id alone.
-# Empty or "all" prints every released id in file order; anything else prints the
-# de-duplicated ids sorted by name. Unknown items, or items that match only pre-staged
-# distros, print an error and return 1.
+# Items are separated by commas and/or whitespace, in any case ("Debian12, ubuntu2404").
+# Each item is matched in this order, and the first kind that matches decides:
+#   1. "all"          every released distro
+#   2. an exact id    that distro, released or pre-staged
+#   3. a family name  its released members ("ubuntu")
+#   4. an id prefix   the released ids starting with it ("ubuntu24")
+# A pre-staged distro is only ever selected by its exact id. The result lists each id once,
+# in distros.list order (the order templates are built in). Unknown items, or items that
+# match only pre-staged distros, print an error and return 1.
 pact_resolve_distros() {
-    local norm token id matched staged_only
-    local -a tokens=() picked=() bad=() staged=()
+    local norm token id staged_only
+    local -a tokens=() matches=() bad=() staged=()
+    local -A chosen=()
     norm="$(pact_normalise_distros "$1")"
-    if [ -z "$norm" ] || [ "$norm" = all ]; then
-        echo "${PACT_RELEASED_DISTRO_IDS[*]}"
-        return 0
-    fi
+    [ -n "$norm" ] || norm=all
     IFS=',' read -r -a tokens <<< "$norm"
     for token in "${tokens[@]}"; do
+        matches=() staged_only=false
         if [ "$token" = all ]; then
-            picked+=("${PACT_RELEASED_DISTRO_IDS[@]}")
-            continue
+            matches=("${PACT_RELEASED_DISTRO_IDS[@]}")
+        elif [ -n "${PACT_DISTRO_NAME[$token]+x}" ]; then
+            matches=("$token")
+        elif [[ " ${PACT_DISTRO_FAMILIES[*]} " == *" $token "* ]]; then
+            for id in "${PACT_DISTRO_IDS[@]}"; do
+                [ "${PACT_DISTRO_FAMILY[$id]}" = "$token" ] || continue
+                if pact_is_staged "$id"; then staged_only=true; else matches+=("$id"); fi
+            done
+        else
+            for id in "${PACT_DISTRO_IDS[@]}"; do
+                [[ "$id" == "$token"* ]] || continue
+                if pact_is_staged "$id"; then staged_only=true; else matches+=("$id"); fi
+            done
         fi
-        matched=false staged_only=false
-        for id in "${PACT_DISTRO_IDS[@]}"; do
-            if [ "$id" = "$token" ]; then
-                picked+=("$id"); matched=true
-            elif [ "${PACT_DISTRO_FAMILY[$id]}" = "$token" ] || [[ "$id" == "$token"* ]]; then
-                if pact_is_staged "$id"; then
-                    staged_only=true
-                else
-                    picked+=("$id"); matched=true
-                fi
-            fi
-        done
-        if [ "$matched" = false ]; then
-            if [ "$staged_only" = true ]; then staged+=("$token"); else bad+=("$token"); fi
+        if [ "${#matches[@]}" -gt 0 ]; then
+            for id in "${matches[@]}"; do chosen[$id]=1; done
+        elif [ "$staged_only" = true ]; then
+            staged+=("$token")
+        else
+            bad+=("$token")
         fi
     done
     if [ "${#bad[@]}" -gt 0 ]; then
@@ -213,7 +255,11 @@ pact_resolve_distros() {
         echo "Pre-staged: ${PACT_STAGED_DISTRO_IDS[*]}" >&2
         return 1
     fi
-    printf '%s\n' "${picked[@]}" | sort -u | tr '\n' ' ' | xargs
+    matches=()
+    for id in "${PACT_DISTRO_IDS[@]}"; do
+        [ -n "${chosen[$id]+x}" ] && matches+=("$id")
+    done
+    echo "${matches[*]}"
 }
 
 # POSIX-safe single-quoting of one word, so any remote shell parses it back to exactly $1.

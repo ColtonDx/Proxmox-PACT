@@ -1287,7 +1287,10 @@ packer_build() {
     # subshell below), never on the command line where `ps` could show them. Packer silently
     # ignores PKR_VAR_* for variables a template does not declare, so for a custom template
     # that declares different ones fall back to -var (visible in `ps`) with a warning.
-    local -a pk_env=()
+    # The VM name comes from the distro list (PACT-<name>). Passed as PKR_VAR_vm_name, which
+    # Packer ignores for a template that does not declare vm_name, so custom templates that
+    # name their VMs themselves keep working.
+    local -a pk_env=("PKR_VAR_vm_name=PACT-${distro_name}")
     if packerfile_declares "$packerfile" proxmox_api_token_id && packerfile_declares "$packerfile" proxmox_api_token_secret; then
         pk_env+=("PKR_VAR_proxmox_api_token_id=$PACKER_TOKEN_ID" "PKR_VAR_proxmox_api_token_secret=$PACKER_TOKEN_SECRET")
     else

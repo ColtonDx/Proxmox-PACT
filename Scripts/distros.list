@@ -9,7 +9,7 @@
 #
 #   id         what users type in --build-distros (lower-case letters and digits)
 #   name       display name; templates are named Template-<name> and, with Packer,
-#              PACT-<name> (see the distro_config map in Packer/Templates/universal.pkr.hcl)
+#              PACT-<name> (build.sh passes it to Packer as the vm_name variable)
 #   offset     VMID offset: the template is VMID_BASE + offset, the Packer template
 #              VMID_BASE + 100 + offset (0-99, unique; never reuse a retired distro's offset)
 #   family     group name that selects every released member (e.g. "ubuntu")
@@ -23,9 +23,8 @@
 #              binary mode) and Fedora *-CHECKSUM (BSD tagged)
 #   algo       checksum algorithm (sha256 or sha512; verified with <algo>sum)
 #
-# Adding a distro: add a line here, a row to the "Supported distros" table in README.md and
-# an entry to the distro_config map in the Packer template. CI (.github/scripts/distro-test.sh)
-# fails if any of them disagree with this file.
+# Adding a distro: add a line here and a row to the "Supported distros" table in README.md.
+# CI (.github/scripts/distro-test.sh) fails if the table disagrees with this file.
 #
 # id         name         offset  family  status    filename                  image_url  sum_url  algo
 debian12     Debian-12    2       debian  released  debian-12-template.qcow2  https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2  https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS  sha512

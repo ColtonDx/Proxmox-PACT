@@ -282,8 +282,11 @@ Copy-paste configs, one-liners, answerfiles, and a sample playbook live in
 
 Every distro is defined in one place, [`Scripts/distros.list`](Scripts/distros.list): its
 id, VMID offset, family, image and checksum URLs. Adding one is a line there plus a row in
-this table and an entry in the Packer template's `distro_config` map; CI fails if they
-disagree.
+this table; CI fails if they disagree.
+
+Only ids in that file are accepted. An unknown or retired id (for example `debian11`) in
+`--build-distros`, `BUILD_DISTROS` in an answerfile, or `proxmox.sh --build` stops the run
+before anything is downloaded or created, so remove retired ids from your answerfiles.
 
 VMIDs are `base + offset` (default base `800`). With Packer, customized
 templates get `base + 100 + offset` (e.g. Debian 12 → 902).
@@ -324,7 +327,10 @@ Neither replaces `Scripts/test.sh`, the only test that builds real templates on 
 
 A release is only published when the static checks, the stubbed build-plan tests
 (`build.sh` and `proxmox.sh` run end to end against fake `qm`/`ssh`/`packer`) and the boot
-test of the smoke set all pass.
+test all pass. The release boot test covers the smoke set plus every distro changed since
+the previous release (every released distro if shared build files changed). Pre-staged
+distros are never boot-tested, and the image check reports a pre-staged image that is not
+published yet as a warning rather than a failure.
 
 ## Documentation
 

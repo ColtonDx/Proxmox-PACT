@@ -124,13 +124,25 @@ esac
 EOF
 
 # curl: "downloads" a dummy image to the -o target.
+#   STUB_SUMS_FILE    served for checksum-file URLs (*SUMS, *CHECKSUM)
+#   STUB_BAD_IMAGES   the first N image downloads are corrupt ("corrupt" instead of "image")
 cat > "$BIN/curl" <<'EOF'
 #!/bin/bash
 echo "curl $*" >> "${STUB_STATE:?}/calls.log"
 [[ "${STUB_FAIL:-}" == *curl* ]] && exit 22
-out=""
-while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done
-[ -n "$out" ] && echo image > "$out"
+out="" url=""
+while [ $# -gt 0 ]; do
+    case "$1" in -o) out="$2"; shift ;; https://*) url="$1" ;; esac
+    shift
+done
+[ -n "$out" ] || exit 0
+if [ -n "${STUB_SUMS_FILE:-}" ] && [[ "$url" == *SUMS || "$url" == *CHECKSUM ]]; then
+    cp "$STUB_SUMS_FILE" "$out"
+    exit 0
+fi
+n=$(( $(cat "$STUB_STATE/images" 2> /dev/null || echo 0) + 1 ))
+echo "$n" > "$STUB_STATE/images"
+if [ "$n" -le "${STUB_BAD_IMAGES:-0}" ]; then echo corrupt > "$out"; else echo image > "$out"; fi
 exit 0
 EOF
 
@@ -240,7 +252,7 @@ new_state() {
     export PACT_PVE_DIR="$STUB_STATE/pve"
     mkdir -p "$STUB_STATE/vms" "$SANDBOX" "$PACT_PVE_DIR/nodes/n1/qemu-server"
     : > "$STUB_STATE/calls.log"
-    unset STUB_FAIL STUB_DELAY_MATCH STUB_DELAY STUB_DELAY_PACKER STUB_PACKER_NAME STUB_PACKER_LEAVE STUB_SSH_FAIL STUB_SSH_DEAD_OUT
+    unset STUB_FAIL STUB_DELAY_MATCH STUB_DELAY STUB_DELAY_PACKER STUB_PACKER_NAME STUB_PACKER_LEAVE STUB_SSH_FAIL STUB_SSH_DEAD_OUT STUB_SUMS_FILE STUB_BAD_IMAGES
 }
 # mkvm ID NAME [DESCRIPTION] [TAGS] [template|vm]   (default: an untagged template)
 mkvm() {
@@ -633,7 +645,7 @@ check "rejects bad target node with Packer" 1 "$rc"
 build --dry-run --proxmox-host=pve.example --build-distros=debian12 --packer-verify-tls=maybe; rc=$?
 check "bad --packer-verify-tls value is not silently accepted" 1 "$rc"
 build --dry-run --proxmox-host=pve.example "--build-distros=Debian12, ubuntu2404 ,fedora44"; rc=$?
-check "a distro list with spaces and capitals is normalised, not rejected" "0 yes" "$rc $([[ "$(cat "$WORK/out")" == *"Selected distros         debian12 fedora44 ubuntu2404"* ]] && echo yes || echo no)"
+check "a distro list with spaces and capitals is normalised, not rejected" "0 yes" "$rc $([[ "$(cat "$WORK/out")" == *"Selected distros         debian12 ubuntu2404 fedora44"* ]] && echo yes || echo no)"
 
 echo "== distro selection end to end: build.sh resolves once, proxmox.sh builds exactly that"
 new_state
@@ -670,6 +682,32 @@ cp "$ROOT/Scripts/proxmox.sh" "$ROOT/Scripts/pact-common.sh" "$WORK/nolist/"
 ( cd "$WORK/cwd" && PACT_LOCK_FILE="$WORK/lock" bash "$WORK/nolist/proxmox.sh" --build=debian12 > "$WORK/out" 2>&1 ); rc=$?
 check "proxmox.sh without distros.list next to it stops" "1 0" "$rc $(grep -c '^qm ' "$STUB_STATE/calls.log")"
 contains "  and says what is missing" "$(cat "$WORK/out")" "distros.list not found"
+
+echo "== checksum mismatch: download and verify are retried, then the build fails"
+# SHA512SUMS listing the hash of a good download ("image\n") under the upstream file name.
+printf '%s  debian-12-genericcloud-amd64.qcow2\n' "$(echo image | sha512sum | cut -d' ' -f1)" > "$WORK/SHA512SUMS"
+new_state
+export STUB_SUMS_FILE="$WORK/SHA512SUMS" STUB_BAD_IMAGES=2
+PACT_CHECKSUM_RETRY_DELAY=0 proxmox --vmid-base=800 --build=debian12; rc=$?
+check "two mismatches then a good download: the build succeeds" "0 802" "$rc $(vms)"
+check "  after three downloads" 3 "$(cat "$STUB_STATE/images")"
+contains "  and says why it retried" "$(cat "$WORK/out")" "Checksum mismatch for Template-Debian-12 (attempt 1 of 3)"
+new_state
+export STUB_SUMS_FILE="$WORK/SHA512SUMS" STUB_BAD_IMAGES=5
+PACT_CHECKSUM_RETRY_DELAY=0 proxmox --vmid-base=800 --build=debian12; rc=$?
+check "a mismatch on every try fails the build with nothing created" "1 " "$rc $(vms)"
+check "  after the configured number of tries" 3 "$(cat "$STUB_STATE/images")"
+lacks "  virt-customize never saw an unverified image" "$(calls)" "virt-customize"
+new_state
+export STUB_SUMS_FILE="$WORK/SHA512SUMS" STUB_BAD_IMAGES=1
+PACT_CHECKSUM_ATTEMPTS=1 PACT_CHECKSUM_RETRY_DELAY=0 proxmox --vmid-base=800 --build=debian12; rc=$?
+check "PACT_CHECKSUM_ATTEMPTS=1 means no retry" "1 1" "$rc $(cat "$STUB_STATE/images")"
+new_state
+: > "$WORK/EMPTYSUMS"
+export STUB_SUMS_FILE="$WORK/EMPTYSUMS"
+PACT_CHECKSUM_RETRY_DELAY=0 proxmox --vmid-base=800 --build=debian12; rc=$?
+check "a checksum file without an entry for the image fails at once (no retry)" "1 1" "$rc $(cat "$STUB_STATE/images")"
+unset STUB_SUMS_FILE STUB_BAD_IMAGES
 
 echo "== a pre-staged distro end to end (temporary copy of Scripts/)"
 mkdir -p "$WORK/staged"
@@ -803,6 +841,8 @@ pk --rebuild-templates; rc=$?
 check "Packer rebuild succeeds" 0 "$rc"
 check "base intermediate removed, Packer template replaced, no temporary VMs" "902" "$(vms)"
 check "new Packer template in place" "packer-new" "$(vmdesc 902)"
+contains "the VM name comes from distros.list through PKR_VAR_vm_name" "$(cat "$STUB_STATE/packer-env.log")" "PKR_VAR_vm_name=PACT-Debian-12"
+lacks "  not through -var" "$(calls)" "vm_name="
 contains "Packer built at the temporary VMID" "$(calls)" "vmid=900000902"
 contains "Packer clones the base by VMID" "$(calls)" "clone_vm_id=802"
 contains "Packer got the ownership tags" "$(calls)" "vm_tags=pact;pact-run-"
@@ -902,6 +942,8 @@ PACT_PACKER_TOKEN_SECRET='tok secret' build --proxmox-host=pve.example --ssh-pri
     --skip-checksum-verify --run-packer --packer-token-id='ci@pam!t' --rebuild-templates; rc=$?
 check "remote Packer build succeeds" "0 902" "$rc $(vms)"
 check "new Packer template in place" "packer-new" "$(vmdesc 902)"
+contains "the VM name comes from distros.list through PKR_VAR_vm_name" "$(cat "$STUB_STATE/packer-env.log")" "PKR_VAR_vm_name=PACT-Debian-12"
+lacks "  not through -var" "$(calls)" "vm_name="
 runid_remote="$(grep -o 'pact-run-[0-9]*' "$STUB_STATE/calls.log" | head -1)"
 check "the same run id is used for the build and Packer phases" "yes" "$([[ "$(calls)" == *"vm_tags=pact;$runid_remote"* ]] && echo yes || echo no)"
 check "finished Packer template carries no run tag" "pact" "$(vmtags 902)"

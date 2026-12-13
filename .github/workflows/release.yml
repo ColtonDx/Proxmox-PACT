@@ -5,8 +5,9 @@ name: Release
 # these pass:
 #   checks - ci.yml: ShellCheck, the stubbed build-plan tests (build.sh -> proxmox.sh end
 #            to end, distro resolution, template lifecycle), Packer validate, Ansible lint
-#   boot   - boot-test.yml for the smoke set: virt-customize as proxmox.sh does, boot
-#            under QEMU/KVM, the Packer playbook, reboot
+#   boot   - boot-test.yml for the smoke set plus every distro changed since the previous
+#            release tag (all released distros if there is none): the image customisation
+#            proxmox.sh applies, boot under QEMU/KVM, the Packer playbook, reboot
 # Assets:
 #   build.sh                        - build.sh pinned to this release (PACT_REF defaults to the tag)
 #   proxmox-pact-<tag>.tar.gz       - the full repository at this release
@@ -28,11 +29,36 @@ jobs:
     name: CI checks
     uses: ./.github/workflows/ci.yml
 
+  boot-scope:
+    name: Distros to boot-test
+    runs-on: ubuntu-latest
+    outputs:
+      base: ${{ steps.base.outputs.base }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Find the previous release tag
+        id: base
+        run: |
+          set -euo pipefail
+          # The newest dated release tag reachable from the parent commit: the release this
+          # push follows. select-distros.sh diffs against it (smoke set + changed distros,
+          # or every released distro if shared files changed). No such tag: test them all.
+          if base="$(git describe --tags --abbrev=0 --match 'v[0-9][0-9].[0-9][0-9].[0-9][0-9]*' HEAD^ 2> /dev/null)"; then
+            echo "Previous release: $base" >> "$GITHUB_STEP_SUMMARY"
+          else
+            base=all
+            echo "No previous release tag found; boot-testing every released distro." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
   boot:
     name: Boot test
+    needs: boot-scope
     uses: ./.github/workflows/boot-test.yml
     with:
-      distro: smoke
+      distro: ${{ needs.boot-scope.outputs.base }}
 
   release:
     name: Package and publish release

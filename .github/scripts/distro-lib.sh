@@ -10,9 +10,10 @@ PACT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=Scripts/pact-common.sh
 . "$PACT_ROOT/Scripts/pact-common.sh"
 
-# Loads Scripts/distros.list (or $1) into the PACT_DISTRO_* variables.
+# Loads Scripts/distros.list into the PACT_DISTRO_* variables. $1, or else
+# $PACT_DISTROS_FILE (used by the tests), names another list.
 load_distro_metadata() {
-    pact_load_distros "${1:-$PACT_ROOT/Scripts/distros.list}"
+    pact_load_distros "${1:-${PACT_DISTROS_FILE:-$PACT_ROOT/Scripts/distros.list}}"
 }
 
 # Prints the lower-cased checksum listed for file name $2 in checksum file $1.

@@ -273,7 +273,8 @@ echo "Using VMID_BASE=${VMID_BASE}, storage=${PROXMOX_STORAGE}, build='${BUILD_D
 # published layouts are handled: the GNU coreutils one used by Debian and Ubuntu
 # ("<hash>  name", or "<hash> *name" in binary mode) and the BSD tagged one used by Fedora
 # ("SHA256 (name) = <hash>"). On mismatch the image is deleted so a bad download can never
-# reach virt-customize or get imported into Proxmox storage.
+# reach virt-customize or get imported into Proxmox storage. Returns 2 on a mismatch and 1
+# on any other failure (no checksum file, no entry for the image).
 verify_image_checksum() {
     local image="$1" download_url="$2" checksum_url="$3" algo="$4" label="$5"
     local remote_name="${download_url##*/}"
@@ -312,7 +313,7 @@ verify_image_checksum() {
         echo "       actual:   $actual" >&2
         echo "       The download is corrupt or has been tampered with; discarding it." >&2
         rm -f "$image"
-        return 1
+        return 2
     fi
 
     echo "Checksum OK ($algo)"
@@ -638,30 +639,45 @@ create_template() {
     local temp
     temp="$(pact_temp_vmid "$vmid")"
 
-    echo "Downloading the image from $download_url"
-    # -f fails (non-zero) on an HTTP error page instead of saving it as the disk image;
-    # --retry rides out transient mirror hiccups.
-    if ! curl -fSL --retry 3 --retry-delay 2 -o "$image" "$download_url"; then
-        echo "Error: failed to download image for $template_name from $download_url" >&2
+    if [ "$VERIFY_CHECKSUMS" = true ] && [ -z "$checksum_url" ]; then
+        echo "Error: no checksum URL defined for $template_name." >&2
+        echo "       Pass --skip-checksum-verify to build without verification." >&2
         return 1
     fi
 
-    # Verify before virt-customize touches the image (which would change its hash).
-    if [ "$VERIFY_CHECKSUMS" = true ]; then
-        if [ -z "$checksum_url" ]; then
-            echo "Error: no checksum URL defined for $template_name." >&2
-            echo "       Pass --skip-checksum-verify to build without verification." >&2
+    # Download and verify; a checksum mismatch is retried a few times, because some mirrors
+    # (Debian's latest/) replace the image and its checksum file in place, and a download
+    # taken mid-update does not match. Any other failure stops at once.
+    local attempt=1 attempts delay rc
+    attempts="$(pact_checksum_attempts)"
+    delay="$(pact_checksum_retry_delay)"
+    while :; do
+        echo "Downloading the image from $download_url"
+        # -f fails (non-zero) on an HTTP error page instead of saving it as the disk image;
+        # --retry rides out transient mirror hiccups.
+        if ! curl -fSL --retry 3 --retry-delay 2 -o "$image" "$download_url"; then
+            echo "Error: failed to download image for $template_name from $download_url" >&2
             return 1
         fi
-        if ! verify_image_checksum "$image" "$download_url" "$checksum_url" "$checksum_algo" "$template_name"; then
-            return 1
+        if [ "$VERIFY_CHECKSUMS" != true ]; then
+            echo "WARNING: skipping checksum verification for $template_name (--skip-checksum-verify)." >&2
+            break
         fi
-    else
-        echo "WARNING: skipping checksum verification for $template_name (--skip-checksum-verify)." >&2
-    fi
+        # Verify before virt-customize touches the image (which would change its hash).
+        verify_image_checksum "$image" "$download_url" "$checksum_url" "$checksum_algo" "$template_name"
+        rc=$?
+        [ "$rc" -eq 0 ] && break
+        if [ "$rc" -eq 2 ] && [ "$attempt" -lt "$attempts" ]; then
+            echo "Checksum mismatch for $template_name (attempt $attempt of $attempts); the mirror may be updating. Downloading again in ${delay}s." >&2
+            sleep "$delay"
+            attempt=$((attempt + 1))
+            continue
+        fi
+        return 1
+    done
 
     echo "Installing qemu-guest-agent into the image"
-    if ! virt-customize -a "$image" --install "$PACT_IMAGE_PACKAGES" > /dev/null; then
+    if ! pact_customize_image "$image" > /dev/null; then
         echo "Error: virt-customize failed for $template_name" >&2
         return 1
     fi

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Boots one distro's cloud image under QEMU/KVM after the same virt-customize step
-# Scripts/proxmox.sh applies, runs the Packer Ansible playbook against it the way Packer
-# does, and checks the result survives a reboot. No Proxmox involved.
+# Customises one distro's cloud image with pact_customize_image (the function proxmox.sh
+# runs on every image), boots it under QEMU/KVM, runs the Packer Ansible playbook against it
+# the way Packer does, and checks the result survives a reboot. No Proxmox involved.
 #
 # Usage: boot-test.sh <distro-id>
 # Env:   WORK_DIR   scratch directory (default: a new temp dir); serial.log lands here
 #        SSH_PORT   host port forwarded to the guest's SSH (default 2222)
-# Needs: qemu-system-x86, qemu-utils, cloud-image-utils, libguestfs-tools (virt-customize,
-#        with a readable host kernel), ansible-core, and a usable /dev/kvm.
+# Needs: qemu-system-x86, qemu-utils, cloud-image-utils, libguestfs-tools (set up by the
+#        workflow so it works for an unprivileged user), ansible-core, and /dev/kvm.
 set -euo pipefail
 
 # shellcheck source=.github/scripts/distro-lib.sh
@@ -62,25 +62,32 @@ boot_vm() {
         -daemonize -pidfile "$PIDFILE"
 }
 
+# A checksum mismatch is retried (same attempts and delay as proxmox.sh): Debian's latest/
+# replaces the image and SHA512SUMS in place, so a download can catch it mid-update.
 step "Download and verify $remote_name"
 image="$WORK_DIR/$remote_name"
-curl -fsSL --retry 3 --retry-delay 2 -o "$image" "$url" || fail "could not download $url"
-curl -fsSL --retry 3 --retry-delay 2 -o "$WORK_DIR/checksums" "$sum_url" || fail "could not download $sum_url"
-expected="$(lookup_checksum "$WORK_DIR/checksums" "$remote_name")"
-[ -n "$expected" ] || fail "$sum_url lists no checksum for $remote_name"
-actual="$("${algo}sum" "$image" | awk '{print $1}')"
-[ "$expected" = "$actual" ] || fail "$algo mismatch (expected $expected, got $actual)"
+attempts="$(pact_checksum_attempts)"
+delay="$(pact_checksum_retry_delay)"
+for ((attempt = 1; ; attempt++)); do
+    curl -fsSL --retry 3 --retry-delay 2 -o "$image" "$url" || fail "could not download $url"
+    curl -fsSL --retry 3 --retry-delay 2 -o "$WORK_DIR/checksums" "$sum_url" || fail "could not download $sum_url"
+    expected="$(lookup_checksum "$WORK_DIR/checksums" "$remote_name")"
+    [ -n "$expected" ] || fail "$sum_url lists no checksum for $remote_name"
+    actual="$("${algo}sum" "$image" | awk '{print $1}')"
+    [ "$expected" = "$actual" ] && break
+    [ "$attempt" -lt "$attempts" ] || fail "$algo mismatch after $attempts attempts (expected $expected, got $actual)"
+    echo "::warning title=Boot test ($distro)::$algo mismatch on attempt $attempt of $attempts; downloading again in ${delay}s"
+    sleep "$delay"
+done
 echo "Checksum OK ($algo)"
 endstep
 
-# The same customisation proxmox.sh applies before the image becomes a template (the
-# package list is shared through Scripts/pact-common.sh), run on the verified image.
-step "virt-customize --install $PACT_IMAGE_PACKAGES (as proxmox.sh does)"
+# pact_customize_image (Scripts/pact-common.sh) is the function proxmox.sh runs on every
+# image before it becomes a template. The runner-specific libguestfs setup (backend, kernel
+# permissions, DNS) is done by the workflow.
+step "pact_customize_image: virt-customize --install $PACT_IMAGE_PACKAGES"
 command -v virt-customize > /dev/null || fail "virt-customize is not installed (libguestfs-tools)"
-[ -w /dev/kvm ] || fail "/dev/kvm is not available to this runner"
-export LIBGUESTFS_BACKEND="${LIBGUESTFS_BACKEND:-direct}"
-timeout 1200 virt-customize -a "$image" --install "$PACT_IMAGE_PACKAGES" \
-    || fail "virt-customize could not install $PACT_IMAGE_PACKAGES into the image"
+pact_customize_image "$image" || fail "virt-customize could not install $PACT_IMAGE_PACKAGES into the image"
 endstep
 
 step "Prepare overlay and cloud-init seed"

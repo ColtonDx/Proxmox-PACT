@@ -60,7 +60,7 @@ jobs:
           pact_load_distros
           for d in "${PACT_DISTRO_IDS[@]}"; do
             echo "::group::validate $d"
-            packer validate \
+            PKR_VAR_vm_name="PACT-${PACT_DISTRO_NAME[$d]}" packer validate \
               -var "distro=$d" \
               -var "proxmox_api_url=https://example.invalid:8006/api2/json" \
               -var "proxmox_api_token_id=ci@pam!tok" \
