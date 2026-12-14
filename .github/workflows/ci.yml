@@ -1,7 +1,7 @@
 name: CI
 
-# Static pre-release checks that need no Proxmox host: shell linting, Packer
-# template validation, and Ansible/YAML linting. The full build + boot test
+# Pre-release checks that need no Proxmox host: shell linting, the stubbed build-plan
+# tests, Packer template validation, and Ansible/YAML linting. The full build + boot test
 # (Scripts/test.sh) still runs manually against a real Proxmox host.
 on:
   push:
@@ -21,9 +21,20 @@ jobs:
       - name: Run ShellCheck
         # shellcheck is preinstalled on GitHub-hosted runners and reads .shellcheckrc
         run: shellcheck Scripts/*.sh .github/scripts/*.sh
+
+  plan:
+    # build.sh and proxmox.sh run end to end against fake qm/ssh/scp/curl/virt-customize/
+    # packer, so distro resolution, the VMID plan and the template lifecycle are checked
+    # without a Proxmox host. The release workflow gates on this job too.
+    name: Build plan tests (stubbed qm/ssh/packer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Distro list, resolution and copies (README, Packer map)
+        run: .github/scripts/distro-test.sh
       - name: Answerfile loader tests
         run: .github/scripts/answerfile-test.sh
-      - name: Template lifecycle and transport tests (stubbed qm/ssh/packer)
+      - name: Template lifecycle, transport and distro selection tests
         run: .github/scripts/proxmox-lifecycle-test.sh
 
   packer:
@@ -44,11 +55,12 @@ jobs:
       - name: packer validate (every distro)
         run: |
           set -euo pipefail
-          # Derive the distro list from proxmox.sh so new distros are covered automatically.
-          distros=$(grep -oE '^[[:space:]]*"[a-z0-9]+\|' Scripts/proxmox.sh | tr -d ' "|')
-          for d in $distros; do
+          # Every id in Scripts/distros.list, so new distros are covered automatically.
+          . Scripts/pact-common.sh
+          pact_load_distros
+          for d in "${PACT_DISTRO_IDS[@]}"; do
             echo "::group::validate $d"
-            packer validate \
+            PKR_VAR_vm_name="PACT-${PACT_DISTRO_NAME[$d]}" packer validate \
               -var "distro=$d" \
               -var "proxmox_api_url=https://example.invalid:8006/api2/json" \
               -var "proxmox_api_token_id=ci@pam!tok" \

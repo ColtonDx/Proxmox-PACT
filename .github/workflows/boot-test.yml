@@ -1,30 +1,43 @@
 name: Boot test
 
-# Boots each selected cloud image under QEMU/KVM, applies the same Ansible playbook Packer
-# runs, and checks the guest survives a reboot. No Proxmox host is needed. By default a PR
-# gets the distros whose metadata row changed plus a smoke set (Debian, Ubuntu, Fedora);
-# changes to the shared build files test every released distro. The full build-on-Proxmox
-# test remains Scripts/test.sh.
+# Customises each selected cloud image with pact_customize_image (the virt-customize step
+# Scripts/proxmox.sh runs on every image), boots it under QEMU/KVM, applies the same
+# Ansible playbook Packer runs, and checks the guest survives a reboot. No Proxmox host is
+# needed. By default a PR gets the distros whose line in Scripts/distros.list changed plus
+# a smoke set (Debian, Ubuntu, Fedora); changes to the shared build files test every
+# released distro. The release workflow calls this with the previous release tag (smoke
+# set + distros changed since) and does not publish unless it passes. Pre-staged distros
+# are never boot-tested. The full build-on-Proxmox test remains Scripts/test.sh.
 on:
   pull_request:
     paths:
       - 'Ansible/**'
       - 'Packer/**'
       - 'Scripts/proxmox.sh'
+      - 'Scripts/pact-common.sh'
+      - 'Scripts/distros.list'
       - '.github/scripts/**'
       - '.github/workflows/boot-test.yml'
   workflow_dispatch:
     inputs:
       distro:
-        description: "Distro id, 'smoke' (default) or 'all'"
+        description: "'smoke' (default), 'all', a family, or distro ids"
+        default: smoke
+        required: false
+  workflow_call:
+    inputs:
+      distro:
+        description: "'smoke', 'all', a family, distro ids, or a git ref to diff against"
+        type: string
         default: smoke
         required: false
 
 permissions:
   contents: read
 
+# Keyed on the calling workflow too, so a manual or PR run never cancels a release's run.
 concurrency:
-  group: boot-test-${{ github.ref }}
+  group: boot-test-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -66,18 +79,46 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Install QEMU and cloud-init tools
+      - name: Install QEMU, cloud-init tools and virt-customize
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils libguestfs-tools
+          # libguestfs networks its appliance through passt when passt is installed (the
+          # runner image ships it) and through QEMU user networking otherwise. On the
+          # Ubuntu 26.04 runner passt runs confined by the guestfs-tools//passt AppArmor
+          # profile, the appliance gets no DHCP lease, and virt-customize --install cannot
+          # resolve names. QEMU user networking works, so make sure passt is absent.
+          sudo apt-get remove -y -qq passt
+          # libguestfs builds its appliance from the host kernel, which Ubuntu keeps
+          # readable by root only; virt-customize runs as the runner user.
+          sudo chmod 0644 /boot/vmlinuz-*
+          dpkg-query -W -f '${Package} ${Version}\n' 'libguestfs0*' guestfs-tools supermin qemu-system-x86 2> /dev/null || true
+          if command -v passt; then echo "::error::passt is still installed"; exit 1; fi
+      - name: Use the upstream DNS servers on the runner
+        # QEMU user networking forwards the appliance's DNS queries to the host's resolvers.
+        # Use the servers systemd-resolved itself uses rather than its 127.0.0.53 stub.
+        # Runner only; proxmox.sh on a Proxmox host is unaffected.
+        run: |
+          echo "Before:"; grep -E '^(nameserver|search)' /etc/resolv.conf || true
+          if [ -s /run/systemd/resolve/resolv.conf ]; then
+            sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+          fi
+          echo "After:"; grep -E '^(nameserver|search)' /etc/resolv.conf
+          if grep -Eq '^nameserver 127\.' /etc/resolv.conf; then
+            echo "::error::/etc/resolv.conf still points at a loopback resolver"
+            exit 1
+          fi
+          getent hosts archive.ubuntu.com
       - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
       - name: Install Ansible
         run: pip install --quiet ansible-core==2.22.0
-      - name: Boot, customise, reboot
+      - name: virt-customize, boot, customise, reboot
         env:
           WORK_DIR: ${{ runner.temp }}/boot-${{ matrix.distro }}
+          # Run the appliance directly under QEMU (no libvirt daemon on the runner).
+          LIBGUESTFS_BACKEND: direct
         run: .github/scripts/boot-test.sh "${{ matrix.distro }}"
       - name: Upload serial console log
         if: failure()

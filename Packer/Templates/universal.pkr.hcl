@@ -2,13 +2,10 @@
 # Universal Proxmox VM Customization Template
 #
 # This Packer template can build images for multiple distributions by passing
-# the 'distro' variable. Supported distros:
-#   - debian12, debian13
-#   - ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610
-#   - fedora44, fedora45
+# the 'distro' variable: any id from Scripts/distros.list.
 #
 # Usage:
-#   packer build -var "distro=debian12" -var-file=vars.json universal.pkr.hcl
+#   packer build -var "distro=debian12" -var "vm_name=PACT-Debian-12" -var-file=vars.json universal.pkr.hcl
 #
 ################################################################################
 
@@ -81,7 +78,12 @@ variable "clone_vm_id" {
 
 variable "distro" {
   type        = string
-  description = "Distribution to build (debian12, debian13, ubuntu2204, ubuntu2404, ubuntu2604, ubuntu2610, fedora44, fedora45)"
+  description = "Distribution to build: an id from Scripts/distros.list"
+}
+
+variable "vm_name" {
+  type        = string
+  description = "Name of the customized template. build.sh passes PACT-<name> from Scripts/distros.list (as PKR_VAR_vm_name)."
 }
 
 variable "ansible_playbook" {
@@ -96,36 +98,7 @@ variable "ansible_varfile" {
   description = "Path to Ansible variables file for playbook"
 }
 
-# Locals for distro-specific configuration
 locals {
-  distro_config = {
-    debian12 = {
-      vm_name = "PACT-Debian-12"
-    }
-    debian13 = {
-      vm_name = "PACT-Debian-13"
-    }
-    ubuntu2204 = {
-      vm_name = "PACT-Ubuntu-2204"
-    }
-    ubuntu2404 = {
-      vm_name = "PACT-Ubuntu-2404"
-    }
-    ubuntu2604 = {
-      vm_name = "PACT-Ubuntu-2604"
-    }
-    ubuntu2610 = {
-      vm_name = "PACT-Ubuntu-2610"
-    }
-    fedora44 = {
-      vm_name = "PACT-Fedora-44"
-    }
-    fedora45 = {
-      vm_name = "PACT-Fedora-45"
-    }
-  }
-
-  config     = local.distro_config[var.distro]
   build_time = timestamp()
 }
 
@@ -140,7 +113,7 @@ source "proxmox-clone" "vm" {
   # VM General Settings
   node                 = "${var.proxmox_target_node}"
   vm_id                = "${var.vmid}"
-  vm_name              = local.config.vm_name
+  vm_name              = var.vm_name
   template_description = "An Image Customized by Packer. Distribution: ${var.distro}. Build Date: ${local.build_time}"
   clone_vm_id          = var.clone_vm_id
   tags                 = var.vm_tags

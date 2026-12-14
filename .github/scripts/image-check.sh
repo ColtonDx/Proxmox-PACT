@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Checks that every distro in Scripts/proxmox.sh still has a reachable image and a
+# Checks that every distro in Scripts/distros.list still has a reachable image and a
 # checksum file that lists that image. Nothing larger than the checksum file is downloaded.
 #
 # Output: a markdown table on stdout (and appended to $GITHUB_STEP_SUMMARY when set).
 # When $FAILURES_FILE is set, a markdown list of failures is written there.
-# Exit status is 1 if any distro failed.
+# Exit status is 1 if any released distro failed. A pre-staged distro whose image is not
+# published yet is expected: it is reported as WARN (and as a ::warning:: annotation) but
+# neither fails the check nor goes into $FAILURES_FILE, so it never opens an issue alone.
 set -uo pipefail
 
-# shellcheck source=/dev/null
+# shellcheck source=.github/scripts/distro-lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/distro-lib.sh"
 load_distro_metadata || exit 2
 
@@ -21,10 +23,11 @@ table="| Distro | Image URL | Checksum file | Entry for image | Result |
 failures=""
 failed=0
 
-for entry in "${DISTRO_METADATA[@]}"; do
-    IFS='|' read -r id _name _offset _filename url sum_url _algo <<<"$entry"
+for id in "${PACT_DISTRO_IDS[@]}"; do
+    url="${PACT_DISTRO_URL[$id]}"
+    sum_url="${PACT_DISTRO_SUM_URL[$id]}"
     note=""
-    [ "${#STAGED_DISTRO_IDS[@]}" -gt 0 ] && is_staged "$id" && note=" (staged)"
+    pact_is_staged "$id" && note=" (staged)"
     remote_name="${url##*/}"
     image_st="FAIL"; sum_st="FAIL"; entry_st="FAIL"; reason=""
 
@@ -53,6 +56,9 @@ for entry in "${DISTRO_METADATA[@]}"; do
 
     if [ -z "$reason" ]; then
         result="PASS"
+    elif pact_is_staged "$id"; then
+        result="WARN"
+        echo "::warning title=Image check ($id, pre-staged)::$reason - expected until the release is published"
     else
         result="FAIL"; failed=1
         failures+="- \`$id\`$note: $reason"$'\n'

@@ -47,7 +47,7 @@ question shows its default in `[brackets]` — press Enter to take it.
             ╭──────────────────────────────────────────────────────────────╮
    .--.     │ Every VM in Proxmox has a numeric ID, and PACT assigns them  │
   |o_o |    │ by adding a fixed offset to this base. With the default base │
-  |:_/ |    │ of 800 you get Debian 12 at 802 and Ubuntu 24.04 at 811.     │
+  |:_/ |    │ of 800 you get Debian 12 at 802 and Ubuntu 24.04 at 812.     │
  //   \ \   │ Change it if 800-830 is already occupied on your cluster —   │
 (|     | )  │ pick a free block, for example 700 or 900. It must be a      │
 /'\_   _/`\ │ plain number and needs enough room above it for every        │
@@ -269,12 +269,24 @@ Copy-paste configs, one-liners, answerfiles, and a sample playbook live in
 
 ## Supported distros
 
-| Distro | Base VMID | Distro | Base VMID |
-|--------|----------:|--------|----------:|
-| Debian 12 | 802 | Ubuntu 26.04 | 814 |
-| Debian 13 | 803 | Ubuntu 26.10 | 815 |
-| Ubuntu 22.04 | 811 | Fedora 44 | 824 |
-| Ubuntu 24.04 | 812 | Fedora 45 | 825 |
+| Distro | Id | Base VMID |
+|--------|----|----------:|
+| Debian 12 | `debian12` | 802 |
+| Debian 13 | `debian13` | 803 |
+| Ubuntu 22.04 | `ubuntu2204` | 811 |
+| Ubuntu 24.04 | `ubuntu2404` | 812 |
+| Ubuntu 26.04 | `ubuntu2604` | 814 |
+| Ubuntu 26.10 | `ubuntu2610` | 815 |
+| Fedora 44 | `fedora44` | 824 |
+| Fedora 45 | `fedora45` | 825 |
+
+Every distro is defined in one place, [`Scripts/distros.list`](Scripts/distros.list): its
+id, VMID offset, family, image and checksum URLs. Adding one is a line there plus a row in
+this table; CI fails if they disagree.
+
+Only ids in that file are accepted. An unknown or retired id (for example `debian11`) in
+`--build-distros`, `BUILD_DISTROS` in an answerfile, or `proxmox.sh --build` stops the run
+before anything is downloaded or created, so remove retired ids from your answerfiles.
 
 VMIDs are `base + offset` (default base `800`). With Packer, customized
 templates get `base + 100 + offset` (e.g. Debian 12 → 902).
@@ -290,8 +302,8 @@ templates get `base + 100 + offset` (e.g. Debian 12 → 902).
 
 Ubuntu 26.10 is an interim release, supported until July 2027 — pick 26.04 LTS
 for anything long-lived. New releases can be pre-staged ahead of their upstream
-date via `STAGED_DISTRO_IDS` in `Scripts/proxmox.sh`: a staged id is left out of
-`all` and the family groups and is only built when named explicitly.
+date by giving them the status `staged` in `Scripts/distros.list`: a staged id is left
+out of `all` and the family groups and is only built when named explicitly.
 
 ## Testing
 
@@ -302,15 +314,23 @@ on every push. See **[Testing and CI](../../wiki/Testing-and-CI)**.
 
 Two more automated layers run without a Proxmox host:
 
-- **Image check** (`image-check.yml`, weekly and on changes to `Scripts/proxmox.sh`):
+- **Image check** (`image-check.yml`, weekly and on changes to `Scripts/distros.list`):
   confirms every distro's image URL responds and its checksum file lists the image.
   Scheduled runs open an issue when an upstream file has moved or disappeared.
-- **Boot test** (`boot-test.yml`, on pull requests that touch the build files): boots the
-  cloud image under QEMU/KVM, runs `Ansible/Playbooks/image_customizations.yml` the way
-  Packer does, and checks the VM reboots cleanly. It covers the distros whose metadata
+- **Boot test** (`boot-test.yml`, on pull requests that touch the build files): applies
+  the same `virt-customize` step `proxmox.sh` does to the cloud image, boots it under
+  QEMU/KVM, runs `Ansible/Playbooks/image_customizations.yml` the way Packer does, and
+  checks the VM reboots cleanly. It covers the distros whose line in `distros.list`
   changed plus a smoke set, or every released distro when shared files change.
 
 Neither replaces `Scripts/test.sh`, the only test that builds real templates on Proxmox.
+
+A release is only published when the static checks, the stubbed build-plan tests
+(`build.sh` and `proxmox.sh` run end to end against fake `qm`/`ssh`/`packer`) and the boot
+test all pass. The release boot test covers the smoke set plus every distro changed since
+the previous release (every released distro if shared build files changed). Pre-staged
+distros are never boot-tested, and the image check reports a pre-staged image that is not
+published yet as a warning rather than a failure.
 
 ## Documentation
 

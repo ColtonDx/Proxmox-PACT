@@ -48,9 +48,9 @@
 #                                  a changed host key is always refused.
 #   --proxmox-storage=POOL         Proxmox storage pool name (default: local-lvm)
 #   --build-distros=LIST               Comma-separated list of distros to build (e.g., debian12,ubuntu2404)
-#                                  Also accepts: all, debian, ubuntu, fedora
-#                                  Pre-staged distros (STAGED_DISTRO_IDS) are excluded from
-#                                  'all' and from groups; name one explicitly to build it
+#                                  Also accepts: all, debian, ubuntu, fedora (Scripts/distros.list)
+#                                  Pre-staged distros (status "staged" in distros.list) are
+#                                  excluded from 'all' and from groups; name one to build it
 #   --answerfile-path=PATH              Path to custom answerfile (.env.local used by default if exists)
 #   --custom-packerfile=PATH       Path to custom Packer template file
 #   --custom-ansible-playbook=PATH     Path to custom Ansible playbook for Packer
@@ -151,6 +151,7 @@ else
               Scripts/tui.sh \
               Scripts/answerfile.sh \
               Scripts/pact-common.sh \
+              Scripts/distros.list \
               Scripts/pact-remote.sh \
               Packer/Templates/universal.pkr.hcl \
               Ansible/Playbooks/image_customizations.yml \
@@ -301,95 +302,10 @@ fi
 [ -n "${PACT_CLOUDINIT_SSH_KEYS:-}" ] && CLOUDINIT_SSH_KEYS="${PACT_CLOUDINIT_SSH_KEYS}"
 [ -n "${PACT_CLOUDINIT_SSH_KEY_FILE:-}" ] && CLOUDINIT_SSH_KEY_FILE="${PACT_CLOUDINIT_SSH_KEY_FILE}"
 
-# Distro metadata (ids, display names, VMID offsets) is defined once in
-# Scripts/proxmox.sh. Parse it here so there is a single source of truth: adding or
-# removing a distro only touches proxmox.sh and the Packer template, never this file.
-declare -a DISTRO_IDS=()
-declare -A DISTRO_NAME=()
-declare -A DISTRO_OFFSET=()
-while IFS= read -r _line; do
-    _entry="${_line#*\"}"; _entry="${_entry%%\"*}"
-    IFS='|' read -r _id _name _offset _ <<< "$_entry"
-    [ -z "$_id" ] && continue
-    DISTRO_IDS+=("$_id")
-    DISTRO_NAME["$_id"]="$_name"
-    DISTRO_OFFSET["$_id"]="$_offset"
-done < <(grep -E '^[[:space:]]*"[a-z0-9]+\|' "$SCRIPT_DIR/proxmox.sh")
-
-if [ "${#DISTRO_IDS[@]}" -eq 0 ]; then
-    echo "Error: could not read distro metadata from $SCRIPT_DIR/proxmox.sh" >&2
-    exit 1
-fi
-
-# Pre-staged distros are wired up ahead of their upstream release (image not published
-# yet), so they stay out of "all" and out of family groups until promoted. Read the list
-# from proxmox.sh for the same reason the metadata is read from there - one source of
-# truth. An empty or missing list simply means nothing is pre-staged.
-declare -a STAGED_DISTRO_IDS=()
-_staged_line="$(grep -E '^declare -a STAGED_DISTRO_IDS=\(' "$SCRIPT_DIR/proxmox.sh" | head -1)"
-if [[ "$_staged_line" =~ \((.*)\) ]]; then
-    read -r -a STAGED_DISTRO_IDS <<< "${BASH_REMATCH[1]//\"/}"
-fi
-
-# True when the given distro id is pre-staged.
-is_staged() {
-    local candidate="$1" staged
-    for staged in ${STAGED_DISTRO_IDS[@]+"${STAGED_DISTRO_IDS[@]}"}; do
-        [ "$staged" = "$candidate" ] && return 0
-    done
-    return 1
-}
-
-# The released distro ids - i.e. everything "all" and the family groups resolve to.
-declare -a RELEASED_DISTRO_IDS=()
-for _id in "${DISTRO_IDS[@]}"; do
-    is_staged "$_id" || RELEASED_DISTRO_IDS+=("$_id")
-done
-
-# Expand a build spec into concrete distro ids. Accepts "all", individual ids, or a
-# group prefix (e.g. "debian" -> debian12/13). "all" and group prefixes resolve to
-# released distros only; a pre-staged distro is selected only by its exact id. Prints the
-# de-duped id list and returns 0; on an unknown token prints an error and returns 1.
-expand_selected() {
-    local spec="$1" token id out="" bad="" staged_token=""
-    if [ -z "$spec" ] || [ "$spec" = "all" ]; then
-        echo "${RELEASED_DISTRO_IDS[*]}"
-        return 0
-    fi
-    for token in ${spec//,/ }; do
-        local matched=false staged_only=false
-        for id in "${DISTRO_IDS[@]}"; do
-            if [ "$id" = "$token" ]; then
-                # An exact id opts in, pre-staged or not.
-                out="$out $id"; matched=true
-            elif [[ "$id" == "$token"* ]]; then
-                if is_staged "$id"; then
-                    staged_only=true
-                else
-                    out="$out $id"; matched=true
-                fi
-            fi
-        done
-        if [ "$matched" = false ]; then
-            if [ "$staged_only" = true ]; then
-                staged_token="$staged_token $token"
-            else
-                bad="$bad $token"
-            fi
-        fi
-    done
-    if [ -n "$staged_token" ]; then
-        echo "Error:$staged_token matches only pre-staged distros - name one explicitly to build it." >&2
-        echo "Pre-staged: ${STAGED_DISTRO_IDS[*]}" >&2
-        return 1
-    fi
-    if [ -n "$bad" ]; then
-        echo "Error: unknown distro(s):$bad" >&2
-        echo "Valid: all, a group (debian/ubuntu/fedora), or one of: ${DISTRO_IDS[*]}" >&2
-        return 1
-    fi
-    echo "$out" | tr ' ' '\n' | sort -u | tr '\n' ' ' | xargs
-}
+# Every distro is defined once, in Scripts/distros.list (read as data by pact_load_distros
+# in pact-common.sh); adding or removing one never touches this file. The selection is
+# resolved by pact_resolve_distros, the same function proxmox.sh, test.sh and CI use.
+pact_load_distros "$SCRIPT_DIR/distros.list" || exit 1
 
 # Selected distros to build (space-separated list of distro IDs)
 SELECTED_DISTROS=""
@@ -517,7 +433,8 @@ Notes:
   - If --interactive is set, no other arguments are allowed (it overrides everything).
   - Without --local, defaults to SSH mode (remote Proxmox).
   - Without --rebuild-templates, existing VMs at target VMIDs are preserved (safer).
-  - --build-distros accepts: all, debian, ubuntu, fedora, individual names (debian12, debian13, ubuntu2204, fedora44, etc.)
+  - --build-distros accepts: all, a family (${PACT_DISTRO_FAMILIES[*]}), or ids:
+    ${PACT_DISTRO_IDS[*]}
   - Pre-staged distros are wired up ahead of their upstream release and are left out of
     'all' and of the family groups; name one explicitly to build it.
   - --custom-packerfile allows using a custom Packer template with --run-packer.
@@ -744,10 +661,12 @@ if [ "$INTERACTIVE_MODE" = true ]; then
 
     # Q1: Ask which images to build
     tui_step "Choose your distros"
-    tui_info "Groups: ${C_BOLD}all${C_RESET}, ${C_BOLD}debian${C_RESET}, ${C_BOLD}ubuntu${C_RESET}, ${C_BOLD}fedora${C_RESET}"
-    tui_info "Individual: ${RELEASED_DISTRO_IDS[*]}"
-    if [ "${#STAGED_DISTRO_IDS[@]}" -gt 0 ]; then
-        tui_info "Pre-staged (not in 'all' - upstream image may not exist yet): ${STAGED_DISTRO_IDS[*]}"
+    _groups="${C_BOLD}all${C_RESET}"
+    for _family in "${PACT_DISTRO_FAMILIES[@]}"; do _groups="$_groups, ${C_BOLD}${_family}${C_RESET}"; done
+    tui_info "Groups: $_groups"
+    tui_info "Individual: ${PACT_RELEASED_DISTRO_IDS[*]}"
+    if [ "${#PACT_STAGED_DISTRO_IDS[@]}" -gt 0 ]; then
+        tui_info "Pre-staged (not in 'all' - upstream image may not exist yet): ${PACT_STAGED_DISTRO_IDS[*]}"
     fi
 
     # Keep asking until valid input is provided
@@ -757,7 +676,7 @@ if [ "$INTERACTIVE_MODE" = true ]; then
         BUILD_DISTROS="$(pact_normalise_distros "${build_input:-all}")"
         if ! [[ "$BUILD_DISTROS" =~ $PACT_RE_DISTROS ]]; then
             tui_warn "Use comma-separated names such as debian12,ubuntu2404 (letters and digits only)."
-        elif SELECTED_DISTROS="$(expand_selected "$BUILD_DISTROS")"; then
+        elif SELECTED_DISTROS="$(pact_resolve_distros "$BUILD_DISTROS")"; then
             BUILD_VALID=true
         fi
     done
@@ -828,9 +747,9 @@ if [ "$INTERACTIVE_MODE" = true ]; then
     SELECTED_VMIDS=()
     PACKER_VMIDS=()
 
-    for distro_id in "${DISTRO_IDS[@]}"; do
+    for distro_id in "${PACT_DISTRO_IDS[@]}"; do
         if [[ " $SELECTED_DISTROS " == *" $distro_id "* ]]; then
-            offset="${DISTRO_OFFSET[$distro_id]}"
+            offset="${PACT_DISTRO_OFFSET[$distro_id]}"
             SELECTED_VMIDS+=("$((VMID_BASE + offset))")
             if [ "$RUN_PACKER" = true ]; then
                 PACKER_VMIDS+=("$((VMID_BASE + 100 + offset))")
@@ -840,17 +759,17 @@ if [ "$INTERACTIVE_MODE" = true ]; then
 
     # Display VMID information as a panel, one row per distro.
     _vmid_rows=()
-    for distro_id in "${DISTRO_IDS[@]}"; do
+    for distro_id in "${PACT_DISTRO_IDS[@]}"; do
         [[ " $SELECTED_DISTROS " == *" $distro_id "* ]] || continue
-        offset="${DISTRO_OFFSET[$distro_id]}"
+        offset="${PACT_DISTRO_OFFSET[$distro_id]}"
         if [ "$RUN_PACKER" = true ]; then
             _vmid_rows+=("$(printf '%-18s %s%-6s%s -> Packer %s%s%s' \
-                "${DISTRO_NAME[$distro_id]}" \
+                "${PACT_DISTRO_NAME[$distro_id]}" \
                 "$C_DIM" "$((VMID_BASE + offset))*" "$C_RESET" \
                 "$C_BOLD" "$((VMID_BASE + 100 + offset))" "$C_RESET")")
         else
             _vmid_rows+=("$(printf '%-18s %s%s%s' \
-                "${DISTRO_NAME[$distro_id]}" "$C_BOLD" "$((VMID_BASE + offset))" "$C_RESET")")
+                "${PACT_DISTRO_NAME[$distro_id]}" "$C_BOLD" "$((VMID_BASE + offset))" "$C_RESET")")
         fi
     done
     if [ "$RUN_PACKER" = true ]; then
@@ -977,9 +896,9 @@ if [ -n "$SSH_KNOWN_HOSTS_PATH" ]; then
 fi
 
 # Parse BUILD_DISTROS into SELECTED_DISTROS (set via --build-distros=, answerfile, env,
-# or interactive mode). expand_selected handles all/groups/ids and reports bad input.
+# or interactive mode). pact_resolve_distros handles all/groups/ids and reports bad input.
 if [ -n "$BUILD_DISTROS" ]; then
-    if ! SELECTED_DISTROS="$(expand_selected "$BUILD_DISTROS")"; then
+    if ! SELECTED_DISTROS="$(pact_resolve_distros "$BUILD_DISTROS")"; then
         exit 1
     fi
 fi
@@ -1046,15 +965,15 @@ echo ""
 # --dry-run: show the resolved plan and exit before doing anything.
 if [ "$DRY_RUN" = true ]; then
     echo "Planned templates (VMID base $VMID_BASE):"
-    for distro_id in "${DISTRO_IDS[@]}"; do
+    for distro_id in "${PACT_DISTRO_IDS[@]}"; do
         [[ " $SELECTED_DISTROS " == *" $distro_id "* ]] || continue
-        offset="${DISTRO_OFFSET[$distro_id]}"
+        offset="${PACT_DISTRO_OFFSET[$distro_id]}"
         staged_note=""
-        is_staged "$distro_id" && staged_note="  [pre-staged - upstream image may not be published yet]"
+        pact_is_staged "$distro_id" && staged_note="  [pre-staged - upstream image may not be published yet]"
         if [ "$RUN_PACKER" = true ]; then
-            echo "  ${DISTRO_NAME[$distro_id]}: base $((VMID_BASE + offset)) -> Packer $((VMID_BASE + 100 + offset))${staged_note}"
+            echo "  ${PACT_DISTRO_NAME[$distro_id]}: base $((VMID_BASE + offset)) -> Packer $((VMID_BASE + 100 + offset))${staged_note}"
         else
-            echo "  ${DISTRO_NAME[$distro_id]}: $((VMID_BASE + offset))${staged_note}"
+            echo "  ${PACT_DISTRO_NAME[$distro_id]}: $((VMID_BASE + offset))${staged_note}"
         fi
     done
     if [ "$CUSTOMIZE_CLOUDINIT" = true ]; then
@@ -1144,7 +1063,7 @@ rm -f "$pidf" "$log"
 exit "$rc"
 EOS
 
-# Prepare the per-run directory (proxmox.sh + pact-common.sh) and take the lock.
+# Prepare the per-run directory (proxmox.sh, pact-common.sh, distros.list) and take the lock.
 setup_run() {
     local wait_s=$(( ${PACT_LOCK_TIMEOUT:-3600} ))
     if [ "$PROXMOX_IS_REMOTE" = true ]; then
@@ -1154,6 +1073,7 @@ setup_run() {
         RUN_READY=true
         pve_scp "$SCRIPT_DIR/proxmox.sh" "$RUN_DIR/" || return 1
         pve_scp "$SCRIPT_DIR/pact-common.sh" "$RUN_DIR/" || return 1
+        pve_scp "$SCRIPT_DIR/distros.list" "$RUN_DIR/" || return 1
         pve_run chmod +x "$RUN_DIR/proxmox.sh" || return 1
         LOCK_TMP="$(mktemp -d)" || return 1
         mkfifo "$LOCK_TMP/in" "$LOCK_TMP/out" || return 1
@@ -1169,7 +1089,7 @@ setup_run() {
     else
         mkdir -p "$RUN_DIR" || return 1
         RUN_READY=true
-        cp "$SCRIPT_DIR/proxmox.sh" "$SCRIPT_DIR/pact-common.sh" "$RUN_DIR/" || return 1
+        cp "$SCRIPT_DIR/proxmox.sh" "$SCRIPT_DIR/pact-common.sh" "$SCRIPT_DIR/distros.list" "$RUN_DIR/" || return 1
         chmod +x "$RUN_DIR/proxmox.sh"
         local lockfile
         lockfile="$(pact_lock_file)" || { echo "Error: no writable directory for the run lock." >&2; return 1; }
@@ -1304,16 +1224,16 @@ start_packer() {
     fi
 
     # Iterate through selected distros, reusing the resolved files.
-    for distro_id in "${DISTRO_IDS[@]}"; do
+    for distro_id in "${PACT_DISTRO_IDS[@]}"; do
         # Check if this distro was selected
         if [[ " $SELECTED_DISTROS " != *" $distro_id "* ]]; then
             continue
         fi
 
-        local offset="${DISTRO_OFFSET[$distro_id]}"
+        local offset="${PACT_DISTRO_OFFSET[$distro_id]}"
         local base_vmid=$((VMID_BASE + offset))
         local vmid=$((base_vmid + 100))
-        packer_build "$distro_id" "$vmid" "$base_vmid" "${DISTRO_NAME[$distro_id]}" \
+        packer_build "$distro_id" "$vmid" "$base_vmid" "${PACT_DISTRO_NAME[$distro_id]}" \
             "$packerfile" "$ansiblefile" "$ansiblevarfile" || return 1
     done
 }
@@ -1367,7 +1287,10 @@ packer_build() {
     # subshell below), never on the command line where `ps` could show them. Packer silently
     # ignores PKR_VAR_* for variables a template does not declare, so for a custom template
     # that declares different ones fall back to -var (visible in `ps`) with a warning.
-    local -a pk_env=()
+    # The VM name comes from the distro list (PACT-<name>). Passed as PKR_VAR_vm_name, which
+    # Packer ignores for a template that does not declare vm_name, so custom templates that
+    # name their VMs themselves keep working.
+    local -a pk_env=("PKR_VAR_vm_name=PACT-${distro_name}")
     if packerfile_declares "$packerfile" proxmox_api_token_id && packerfile_declares "$packerfile" proxmox_api_token_secret; then
         pk_env+=("PKR_VAR_proxmox_api_token_id=$PACKER_TOKEN_ID" "PKR_VAR_proxmox_api_token_secret=$PACKER_TOKEN_SECRET")
     else
@@ -1624,10 +1547,8 @@ if [ "$SKIP_CHECKSUM_VERIFY" = true ]; then
     PROXMOX_SCRIPT_ARGS+=("--skip-checksum-verify")
 fi
 
-# Add build list to arguments
-if [ -n "$BUILD_DISTROS" ]; then
-    PROXMOX_SCRIPT_ARGS+=("--build=$BUILD_DISTROS")
-fi
+# The resolved ids (never the raw selection), so proxmox.sh builds exactly what was planned.
+PROXMOX_SCRIPT_ARGS+=("--build=${SELECTED_DISTROS// /,}")
 
 # Run proxmox.sh to create templates (SSH to remote or run locally)
 if [ "$PROXMOX_IS_REMOTE" = true ]; then
@@ -1645,7 +1566,7 @@ else
     echo "Running proxmox.sh locally..."
 fi
 
-# Per-run directory on the host (or here) holding proxmox.sh + pact-common.sh, and the lock
+# Per-run directory on the host (or here) holding proxmox.sh and its companion files, and the lock
 # that is held until the very end of the run.
 if ! setup_run; then
     echo "Error: could not prepare the run on $([ "$PROXMOX_IS_REMOTE" = true ] && echo "$PROXMOX_HOST" || echo "this host")." >&2

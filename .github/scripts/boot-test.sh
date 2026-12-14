@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
-# Boots one distro's cloud image under QEMU/KVM, runs the Packer Ansible playbook against
-# it the way Packer does, and checks the result survives a reboot. No Proxmox involved.
+# Customises one distro's cloud image with pact_customize_image (the function proxmox.sh
+# runs on every image), boots it under QEMU/KVM, runs the Packer Ansible playbook against it
+# the way Packer does, and checks the result survives a reboot. No Proxmox involved.
 #
 # Usage: boot-test.sh <distro-id>
 # Env:   WORK_DIR   scratch directory (default: a new temp dir); serial.log lands here
 #        SSH_PORT   host port forwarded to the guest's SSH (default 2222)
+# Needs: qemu-system-x86, qemu-utils, cloud-image-utils, libguestfs-tools (set up by the
+#        workflow so it works for an unprivileged user), ansible-core, and /dev/kvm.
 set -euo pipefail
 
-# shellcheck source=/dev/null
+# shellcheck source=.github/scripts/distro-lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/distro-lib.sh"
 
 distro="${1:?usage: boot-test.sh <distro-id>}"
 load_distro_metadata
-entry="$(metadata_for "$distro")" || { echo "Unknown distro: $distro" >&2; exit 2; }
-IFS='|' read -r _id _name _offset _filename url sum_url algo <<<"$entry"
+[ -n "${PACT_DISTRO_NAME[$distro]+x}" ] || { echo "Unknown distro: $distro" >&2; exit 2; }
+url="${PACT_DISTRO_URL[$distro]}"
+sum_url="${PACT_DISTRO_SUM_URL[$distro]}"
+algo="${PACT_DISTRO_ALGO[$distro]}"
 remote_name="${url##*/}"
 
 WORK_DIR="${WORK_DIR:-$(mktemp -d)}"
@@ -57,15 +62,61 @@ boot_vm() {
         -daemonize -pidfile "$PIDFILE"
 }
 
+# A checksum mismatch is retried (same attempts and delay as proxmox.sh): Debian's latest/
+# replaces the image and SHA512SUMS in place, so a download can catch it mid-update.
 step "Download and verify $remote_name"
 image="$WORK_DIR/$remote_name"
-curl -fsSL --retry 3 --retry-delay 2 -o "$image" "$url" || fail "could not download $url"
-curl -fsSL --retry 3 --retry-delay 2 -o "$WORK_DIR/checksums" "$sum_url" || fail "could not download $sum_url"
-expected="$(lookup_checksum "$WORK_DIR/checksums" "$remote_name")"
-[ -n "$expected" ] || fail "$sum_url lists no checksum for $remote_name"
-actual="$("${algo}sum" "$image" | awk '{print $1}')"
-[ "$expected" = "$actual" ] || fail "$algo mismatch (expected $expected, got $actual)"
+attempts="$(pact_checksum_attempts)"
+delay="$(pact_checksum_retry_delay)"
+for ((attempt = 1; ; attempt++)); do
+    curl -fsSL --retry 3 --retry-delay 2 -o "$image" "$url" || fail "could not download $url"
+    curl -fsSL --retry 3 --retry-delay 2 -o "$WORK_DIR/checksums" "$sum_url" || fail "could not download $sum_url"
+    expected="$(lookup_checksum "$WORK_DIR/checksums" "$remote_name")"
+    [ -n "$expected" ] || fail "$sum_url lists no checksum for $remote_name"
+    actual="$("${algo}sum" "$image" | awk '{print $1}')"
+    [ "$expected" = "$actual" ] && break
+    [ "$attempt" -lt "$attempts" ] || fail "$algo mismatch after $attempts attempts (expected $expected, got $actual)"
+    echo "::warning title=Boot test ($distro)::$algo mismatch on attempt $attempt of $attempts; downloading again in ${delay}s"
+    sleep "$delay"
+done
 echo "Checksum OK ($algo)"
+endstep
+
+# pact_customize_image (Scripts/pact-common.sh) is the function proxmox.sh runs on every
+# image before it becomes a template. The runner-specific libguestfs setup (backend, kernel
+# permissions, DNS) is done by the workflow.
+
+# PACT_BOOT_TEST_DIAG=1 (off by default; set it in the workflow when debugging) shows the
+# network the libguestfs appliance gives package installs: the backend libguestfs chose
+# (passt or QEMU user networking), the appliance's DHCP client log, and resolv.conf,
+# addresses, routes and a name lookup from inside a virt-customize command. It runs on a
+# throw-away overlay, so the image itself is untouched.
+appliance_network_diag() {
+    local overlay="$WORK_DIR/diag.qcow2" log="$WORK_DIR/diag-verbose.log"
+    echo "virt-customize: $(virt-customize --version 2>&1)"
+    echo "LIBGUESTFS_BACKEND=${LIBGUESTFS_BACKEND:-<unset>}"
+    qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$overlay" || return 1
+    virt-customize -v -x -a "$overlay" --run-command '{
+        echo "== /etc/resolv.conf"; ls -l /etc/resolv.conf; cat /etc/resolv.conf
+        echo "== addresses"; ip -4 addr 2> /dev/null || cat /proc/net/dev
+        echo "== routes"; ip route 2> /dev/null || cat /proc/net/route
+        echo "== getent hosts archive.ubuntu.com"; getent hosts archive.ubuntu.com || echo "(no answer)"
+    } > /root/pact-diag.txt 2>&1' > "$log" 2>&1 || { tail -n 40 "$log"; return 1; }
+    echo "== network backend and appliance DHCP (virt-customize -v)"
+    grep -aE 'run: passt|passt: not found|-netdev|dhcpcd|dhclient|eth0: ' "$log" | sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\\x1b\[[0-9;]*m//g' | head -n 60
+    echo "== inside the appliance, as a command sees it"
+    virt-cat -a "$overlay" /root/pact-diag.txt
+    rm -f "$overlay" "$log"
+}
+
+step "pact_customize_image: virt-customize --install $PACT_IMAGE_PACKAGES"
+command -v virt-customize > /dev/null || fail "virt-customize is not installed (libguestfs-tools)"
+if [ "${PACT_BOOT_TEST_DIAG:-}" = 1 ]; then
+    echo "--- appliance network diagnostic ---"
+    appliance_network_diag || echo "::warning title=Boot test ($distro)::the appliance network diagnostic did not run"
+    echo "--- end of diagnostic ---"
+fi
+pact_customize_image "$image" || fail "virt-customize could not install $PACT_IMAGE_PACKAGES into the image"
 endstep
 
 step "Prepare overlay and cloud-init seed"
@@ -105,11 +156,11 @@ step "Wait for cloud-init"
 cloud_init_wait 600 || fail "cloud-init did not finish successfully"
 endstep
 
-# Scripts/proxmox.sh installs qemu-guest-agent into each image with virt-customize before
-# Packer runs, so the base cloud images do not necessarily carry it. Do the same here.
-step "Install qemu-guest-agent (as proxmox.sh does)"
-guest 'if command -v apt-get >/dev/null; then sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-guest-agent; else sudo dnf install -y -q qemu-guest-agent; fi' \
-    || fail "could not install qemu-guest-agent"
+# Checked before the playbook runs, which could otherwise install them itself.
+step "Check the virt-customize packages are in the booted image"
+# shellcheck disable=SC2016
+guest 'export PATH=$PATH:/usr/sbin:/sbin; command -v qemu-ga >/dev/null && [ -e /usr/share/bash-completion/bash_completion ]' \
+    || fail "qemu-guest-agent or bash-completion is missing although virt-customize installed them"
 endstep
 
 step "Run Ansible/Playbooks/image_customizations.yml"
@@ -126,11 +177,11 @@ INV
 ) || fail "the customisation playbook failed"
 endstep
 
-# unzip/zip/curl/nano come from the playbook; qemu-guest-agent is what Packer's
-# qemu_agent = true needs (installed above).
+# unzip/zip/curl/nano come from the playbook; qemu-guest-agent (what Packer's
+# qemu_agent = true needs) and bash-completion from the virt-customize step above.
 check_guest() {
     # shellcheck disable=SC2016
-    guest 'export PATH=$PATH:/usr/sbin:/sbin; for c in unzip zip curl nano qemu-ga; do command -v "$c" >/dev/null || { echo "missing: $c"; exit 1; }; done'
+    guest 'export PATH=$PATH:/usr/sbin:/sbin; for c in unzip zip curl nano qemu-ga; do command -v "$c" >/dev/null || { echo "missing: $c"; exit 1; }; done; [ -e /usr/share/bash-completion/bash_completion ] || { echo "missing: bash-completion"; exit 1; }'
 }
 
 step "Assert customisations"

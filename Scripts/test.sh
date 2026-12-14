@@ -36,7 +36,7 @@
 # Common options (see --help for the full list):
 #   --vmid-base=NUM        Base VMID for the test range (default: 88000)
 #   --build-distros=LIST   Distros to test (default: all). e.g. debian12,ubuntu2404
-#                          Pre-staged distros (see STAGED_DISTRO_IDS in proxmox.sh) are
+#                          Pre-staged distros (status "staged" in Scripts/distros.list) are
 #                          left out of 'all'; name one explicitly to test it.
 #   --mode=MODE            variable | answerfile | both (default: both)
 #   --run-packer           Also build & boot-test Packer-customized templates
@@ -204,94 +204,11 @@ pve_exec() {
 }
 
 #####################################################################################
-################### DISTRO METADATA (parsed from proxmox.sh to avoid drift)
+################### DISTRO LIST (Scripts/distros.list, read through pact-common.sh)
 #####################################################################################
 
-declare -a DISTRO_IDS=()
-declare -A DISTRO_OFFSET=()
-declare -A DISTRO_NAME=()
-declare -a STAGED_DISTRO_IDS=()
-declare -a RELEASED_DISTRO_IDS=()
-
-parse_distro_metadata() {
-    local src="$REPO_ROOT/Scripts/proxmox.sh"
-    if [ ! -f "$src" ]; then
-        echo "Error: cannot find $src to read distro metadata" >&2
-        exit 1
-    fi
-    local line entry id name offset
-    # Metadata rows look like:  "debian12|Debian-12|2|file.qcow2|https://..."
-    while IFS= read -r line; do
-        entry="${line#*\"}"; entry="${entry%%\"*}"
-        IFS='|' read -r id name offset _ <<< "$entry"
-        [ -z "$id" ] && continue
-        DISTRO_IDS+=("$id")
-        DISTRO_NAME["$id"]="$name"
-        DISTRO_OFFSET["$id"]="$offset"
-    done < <(grep -E '^[[:space:]]*"[a-z0-9]+\|' "$src")
-
-    if [ "${#DISTRO_IDS[@]}" -eq 0 ]; then
-        echo "Error: parsed zero distros from $src" >&2
-        exit 1
-    fi
-
-    # Pre-staged distros (wired up ahead of their upstream release) live in their own list
-    # in proxmox.sh. They are excluded from "all" and from group matches here too, so a
-    # default test run never fails on an image that is not published yet.
-    local staged_line
-    staged_line="$(grep -E '^declare -a STAGED_DISTRO_IDS=\(' "$src" | head -1)"
-    if [[ "$staged_line" =~ \((.*)\) ]]; then
-        read -r -a STAGED_DISTRO_IDS <<< "${BASH_REMATCH[1]//\"/}"
-    fi
-    for id in "${DISTRO_IDS[@]}"; do
-        is_staged "$id" || RELEASED_DISTRO_IDS+=("$id")
-    done
-}
-
-# True when the given distro id is pre-staged (see STAGED_DISTRO_IDS in proxmox.sh).
-is_staged() {
-    local candidate="$1" staged
-    for staged in ${STAGED_DISTRO_IDS[@]+"${STAGED_DISTRO_IDS[@]}"}; do
-        [ "$staged" = "$candidate" ] && return 0
-    done
-    return 1
-}
-
-# Expand a BUILD_DISTROS list (groups like "debian"/prefixes, individual ids, or
-# "all") into the concrete distro ids. "all" and group prefixes resolve to released
-# distros only; a pre-staged distro is selected only by its exact id. Echoes a
-# space-separated, de-duped list.
-expand_selected() {
-    local spec="$1" token id out=""
-    if [ -z "$spec" ] || [ "$spec" = "all" ]; then
-        echo "${RELEASED_DISTRO_IDS[*]}"
-        return
-    fi
-    for token in ${spec//,/ }; do
-        local matched=false staged_only=false
-        for id in "${DISTRO_IDS[@]}"; do
-            if [ "$id" = "$token" ]; then
-                # An exact id opts in, pre-staged or not.
-                out="$out $id"; matched=true
-            elif [[ "$id" == "$token"* ]]; then
-                # A group/prefix match (e.g. "debian" -> debian12/13) skips pre-staged.
-                if is_staged "$id"; then
-                    staged_only=true
-                else
-                    out="$out $id"; matched=true
-                fi
-            fi
-        done
-        if [ "$matched" = false ]; then
-            if [ "$staged_only" = true ]; then
-                echo "Warning: '$token' matches only pre-staged distros (${STAGED_DISTRO_IDS[*]}) - name one explicitly to test it. Ignoring." >&2
-            else
-                echo "Warning: unknown distro '$token' - ignoring" >&2
-            fi
-        fi
-    done
-    echo "$out" | tr ' ' '\n' | sort -u | tr '\n' ' ' | xargs
-}
+# shellcheck source=Scripts/pact-common.sh
+. "$SCRIPT_DIR/pact-common.sh"
 
 #####################################################################################
 ################### CLEANUP
@@ -406,7 +323,7 @@ boot_test() {
 final_vmids_for() {
     local selected="$1" id offset vmid
     for id in $selected; do
-        offset="${DISTRO_OFFSET[$id]}"
+        offset="${PACT_DISTRO_OFFSET[$id]}"
         if [ "$RUN_PACKER" = true ]; then
             vmid=$((TEST_VMID_BASE + 100 + offset))
         else
@@ -513,7 +430,7 @@ run_phase() {
     # Verify + boot-test each expected template, then delete it.
     while read -r vmid id; do
         [ -z "$vmid" ] && continue
-        local label="$mode/${DISTRO_NAME[$id]}"
+        local label="$mode/${PACT_DISTRO_NAME[$id]}"
         if verify_template "$vmid" "$label"; then
             boot_test "$vmid" "$label"
         fi
@@ -571,12 +488,11 @@ preflight() {
 ################### MAIN
 #####################################################################################
 
-parse_distro_metadata
+pact_load_distros "$SCRIPT_DIR/distros.list" || exit 1
 preflight
 
-SELECTED="$(expand_selected "$BUILD_DISTROS")"
-if [ -z "$SELECTED" ]; then
-    echo "Error: no valid distros selected from '$BUILD_DISTROS'" >&2
+# Same resolution as build.sh and proxmox.sh: an unknown name stops the run.
+if ! SELECTED="$(pact_resolve_distros "$BUILD_DISTROS")"; then
     exit 1
 fi
 

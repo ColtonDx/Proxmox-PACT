@@ -1,0 +1,37 @@
+# Proxmox-PACT distro list: the only place a distro is defined.
+#
+# Every script reads this file through pact_load_distros (Scripts/pact-common.sh); it is
+# plain data and is never sourced or executed. build.sh ships it to the Proxmox host next
+# to proxmox.sh and pact-common.sh.
+#
+# One distro per line, fields separated by spaces or tabs (no field may contain either).
+# Lines starting with # and blank lines are ignored. Columns:
+#
+#   id         what users type in --build-distros (lower-case letters and digits)
+#   name       display name; templates are named Template-<name> and, with Packer,
+#              PACT-<name> (build.sh passes it to Packer as the vm_name variable)
+#   offset     VMID offset: the template is VMID_BASE + offset, the Packer template
+#              VMID_BASE + 100 + offset (0-99, unique; never reuse a retired distro's offset)
+#   family     group name that selects every released member (e.g. "ubuntu")
+#   status     released, or staged: wired up ahead of its upstream release. A staged distro
+#              is left out of "all" and of its family and is only built when named by id.
+#              On release day, changing staged to released is the only change needed.
+#   filename   local file name the image is downloaded to on the Proxmox host
+#   image_url  cloud image URL
+#   sum_url    checksum file the distro publishes alongside the image. Three layouts are
+#              handled: Debian SHA512SUMS and Ubuntu SHA256SUMS (GNU coreutils, Ubuntu in
+#              binary mode) and Fedora *-CHECKSUM (BSD tagged)
+#   algo       checksum algorithm (sha256 or sha512; verified with <algo>sum)
+#
+# Adding a distro: add a line here and a row to the "Supported distros" table in README.md.
+# CI (.github/scripts/distro-test.sh) fails if the table disagrees with this file.
+#
+# id         name         offset  family  status    filename                  image_url  sum_url  algo
+debian12     Debian-12    2       debian  released  debian-12-template.qcow2  https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2  https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS  sha512
+debian13     Debian-13    3       debian  released  debian-13-template.qcow2  https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2  https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS  sha512
+ubuntu2204   Ubuntu-2204  11      ubuntu  released  ubuntu-2204-template.img  https://cloud-images.ubuntu.com/releases/22.04/release/ubuntu-22.04-server-cloudimg-amd64.img  https://cloud-images.ubuntu.com/releases/22.04/release/SHA256SUMS  sha256
+ubuntu2404   Ubuntu-2404  12      ubuntu  released  ubuntu-2404-template.img  https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img  https://cloud-images.ubuntu.com/releases/24.04/release/SHA256SUMS  sha256
+ubuntu2604   Ubuntu-2604  14      ubuntu  released  ubuntu-2604-template.img  https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-amd64.img  https://cloud-images.ubuntu.com/releases/26.04/release/SHA256SUMS  sha256
+ubuntu2610   Ubuntu-2610  15      ubuntu  released  ubuntu-2610-template.img  https://cloud-images.ubuntu.com/releases/stonking/release/ubuntu-26.10-server-cloudimg-amd64.img  https://cloud-images.ubuntu.com/releases/stonking/release/SHA256SUMS  sha256
+fedora44     Fedora-44    24      fedora  released  fedora-44-template.qcow2  https://fedora.mirror.constant.com/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2  https://fedora.mirror.constant.com/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-44-1.7-x86_64-CHECKSUM  sha256
+fedora45     Fedora-45    25      fedora  released  fedora-45-template.qcow2  https://fedora.mirror.constant.com/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2  https://fedora.mirror.constant.com/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-45-1.4-x86_64-CHECKSUM  sha256
