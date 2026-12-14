@@ -113,7 +113,7 @@ jobs:
         with:
           python-version: '3.x'
       - name: Install Ansible
-        run: pip install --quiet ansible-core==2.22.0
+        run: pip install --quiet ansible-core==2.22.1
       - name: virt-customize, boot, customise, reboot
         env:
           WORK_DIR: ${{ runner.temp }}/boot-${{ matrix.distro }}
